@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-Design phase. No runnable Rust application exists yet.
+The first milestone is complete: a minimal HTTP service that responds to `GET /`. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -93,7 +93,7 @@ Write the first test in a `#[cfg(test)]` module in `src/main.rs` before implemen
 
 Implement each milestone independently while preserving existing functionality.
 
-- [ ] **Minimal HTTP service**
+- [x] **Minimal HTTP service**
   - HTTP server and greeting endpoint
   - Automated tests
 
