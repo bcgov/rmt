@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first milestone is complete: a minimal HTTP service that responds to `GET /`. Later milestones are listed in the [roadmap](#roadmap).
+The first two milestones are complete: a minimal HTTP service that responds to `GET /`, and quality gates that developers and continuous integration both run through the `Makefile`. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -63,7 +63,7 @@ Keep the router, greeting handler, server startup, and tests in `src/main.rs`. E
 ### Run
 
 ```sh
-cargo run
+make run
 ```
 
 ### Verify
@@ -84,7 +84,7 @@ Hello, world!
 ### Test
 
 ```sh
-cargo test
+make test
 ```
 
 Write the first test in a `#[cfg(test)]` module in `src/main.rs` before implementing the handler. Send `GET /` through the Axum router in memory so the test can run without binding a port. Verify the response status, content type, and exact response body.
@@ -97,7 +97,7 @@ Implement each milestone independently while preserving existing functionality.
   - HTTP server and greeting endpoint
   - Automated tests
 
-- [ ] **Quality gates**
+- [x] **Quality gates**
   - `Makefile` with `run`, `test`, `lint`, and `check`
   - Continuous integration
   - Formatting and linting
@@ -179,7 +179,15 @@ Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible
 
 ## Developer Experience
 
-The commands below are planned and will be introduced with their milestones. Until then, use `cargo` directly.
+### Prerequisites
+
+- [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml` on first use.
+- A C linker and GNU Make.
+- [cargo-deny](https://embarkstudios.github.io/cargo-deny/), for `make check`:
+
+  ```sh
+  cargo install --locked cargo-deny@0.22.3
+  ```
 
 ### Supported platforms
 
@@ -200,18 +208,21 @@ To keep behaviour the same on every platform:
 
 ### Commands
 
-The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent.
+The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent. Commands from the Quality gates milestone are available now; the others are planned and arrive with their milestones.
 
 | Command | Purpose | Milestone |
 |---|---|---|
 | `make run` | Run the service with Cargo | Quality gates |
 | `make test` | Run unit tests | Quality gates |
 | `make lint` | Check formatting and run Clippy | Quality gates |
-| `make check` | Run the same checks as continuous integration | Quality gates |
+| `make deny` | Scan dependencies for vulnerabilities, licences, banned crates, and sources | Quality gates |
+| `make check` | Run `lint`, `test`, and `deny`, the same checks as continuous integration | Quality gates |
 | `make docker-build` | Build the container image | Deployment |
 | `make up` / `make down` | Start or stop the containerized service | Deployment |
 | `make test-integration` | Run integration tests | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
+
+Run `make check` before opening a pull request. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database.
 
 ### Local workflow
 
