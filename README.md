@@ -236,8 +236,9 @@ A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, als
 
 These error responses are sent unchanged:
 
-- A response that already has a body, including the plain text of an Axum extractor that rejects its input.
+- A response that already has a body, including the plain text of an Axum extractor that rejects its input. A streamed body of unknown length counts as one, even if it turns out to be empty.
 - A status without a standard phrase, such as 499, because it has no `title`.
+- The bare 4xx for a [malformed HTTP request](#request-lines), which never reaches the service.
 
 ## Roadmap
 

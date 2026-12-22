@@ -202,7 +202,10 @@ mod tests {
                     "/status/{code}",
                     get(|Path(code): Path<u16>| async move { StatusCode::from_u16(code).unwrap() }),
                 )
-                .route("/text-error", get(text_error))
+                .route(
+                    "/text-error",
+                    get(|| async { (StatusCode::NOT_FOUND, "no page") }),
+                )
                 .route(
                     "/streamed-error",
                     get(|| async {
@@ -275,10 +278,6 @@ mod tests {
                     }),
                 ),
         )
-    }
-
-    async fn text_error() -> (StatusCode, &'static str) {
-        (StatusCode::NOT_FOUND, "no page")
     }
 
     /// An error with a cause.

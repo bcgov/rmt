@@ -63,8 +63,8 @@ impl IntoResponse for Error {
     }
 }
 
-/// Gives `response` an RFC 9457 body if it came from an [`Error`], which is returned, or if it is
-/// an error response with an empty body.
+/// Gives an error response its RFC 9457 body, unless it already has a body or its status has no
+/// standard phrase. Returns the [`Error`] that the response came from, if any.
 pub fn write_body(response: &mut Response, request_id: &str) -> Option<Arc<Error>> {
     let error = response.extensions_mut().remove::<Arc<Error>>();
     let status = match &error {
