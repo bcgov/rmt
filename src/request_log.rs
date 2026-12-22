@@ -91,7 +91,7 @@ impl Drop for RequestLine {
         let status = self.status.map(|status| status.as_u16());
         match status {
             None => tracing::warn!(%method, path, duration_ms, "request"),
-            Some(500..) => tracing::error!(%method, path, status, duration_ms, "request"),
+            Some(500..=599) => tracing::error!(%method, path, status, duration_ms, "request"),
             Some(_) => tracing::info!(%method, path, status, duration_ms, "request"),
         }
     }

@@ -77,9 +77,13 @@ Expected response:
 ```http
 HTTP/1.1 200 OK
 Content-Type: text/plain; charset=utf-8
+X-Request-ID: 01a29f82-de98-708f-9998-7f62ba247e9f
+X-Correlation-ID: 01a29f82-de98-708f-9998-7f63aa66a394
 
 Hello, world!
 ```
+
+The [IDs](#request-and-correlation-ids) differ on every request.
 
 ### Test
 
@@ -164,6 +168,8 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
 - `path` leaves out the query string. The query string, headers and bodies are not in the line, because they may hold secrets.
 
+A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
+
 ### Request and correlation IDs
 
 Every line written during a request, including those from handlers, has the request's two IDs. Every response returns them. They are defined in the [glossary](GLOSSARY.md), and [ADR 0002](docs/adr/0002-request-and-correlation-ids.md) explains how they are handled.
@@ -176,6 +182,8 @@ Every line written during a request, including those from handlers, has the requ
 An absent, invalid or repeated correlation ID is replaced by a generated one. A bad value does not fail the request and is never logged. Generated IDs are lower-case UUID v7.
 
 A task started with `tokio::spawn` does not inherit the IDs. Add `.instrument(tracing::Span::current())` to its future to keep them.
+
+Do not use `request_id`, `correlation_id` or any field in the [first table](#logging) as a field name in a log call: the line would have the same key twice.
 
 ## Roadmap
 

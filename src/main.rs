@@ -224,6 +224,8 @@ mod tests {
             ("GET", "/status/499", 499, "INFO"),
             ("GET", "/status/500", 500, "ERROR"),
             ("GET", "/status/503", 503, "ERROR"),
+            ("GET", "/status/599", 599, "ERROR"),
+            ("GET", "/status/600", 600, "INFO"),
         ] {
             let response = send(router_with_test_routes(), request(method, path)).await;
 
