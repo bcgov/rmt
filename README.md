@@ -97,34 +97,44 @@ Implement each milestone independently while preserving existing functionality.
   - HTTP server and greeting endpoint
   - Automated tests
 
+- [ ] **Quality gates**
+  - `Makefile` with `run`, `test`, `lint`, and `check`
+  - Continuous integration
+  - Formatting and linting
+  - Dependency and vulnerability scanning
+
 - [ ] **Configuration**
   - Environment-based configuration
   - Sensible defaults
   - Configuration validation
+  - `.env.example` with local-only values
 
 - [ ] **Structured logging and error handling**
   - JSON logs
   - Request and correlation IDs
   - Consistent error handling
-  - Sensitive data protection
 
-- [ ] **Observability**
-  - OpenTelemetry integration
-  - Distributed tracing
-  - Request latency and error metrics
-  - Optional telemetry collector
+- [ ] **Minimal security baseline**
+  - Request timeouts
+  - Request body size limits
+  - Secrets and sensitive data kept out of logs
 
 - [ ] **Service lifecycle**
   - Health checks
   - Readiness and liveness endpoints
   - Graceful shutdown
 
-- [ ] **Deployment and quality assurance**
-  - Container image
-  - Continuous integration
-  - Formatting and linting
-  - Dependency and vulnerability scanning
+- [ ] **Deployment**
+  - Container image for `amd64` and `arm64`
+  - Docker Compose file to run the service locally
   - Integration tests
+
+- [ ] **Observability**
+  - OpenTelemetry integration
+  - Distributed tracing
+  - Request latency and error metrics
+  - Telemetry flushed on shutdown
+  - Optional telemetry collector in Docker Compose
 
 - [ ] **Resilient communication**
   - HTTP client
@@ -133,30 +143,82 @@ Implement each milestone independently while preserving existing functionality.
   - Exponential backoff and jitter
   - Circuit breakers where justified
 
-- [ ] **Redis Streams**
-  - Message production and consumption
-  - Consumer groups
-  - Message acknowledgement
-  - Pending message recovery
-  - Idempotency
-  - Dead-letter queues
-  - Trace context propagation
-
 - [ ] **PostgreSQL**
+  - Local instance in Docker Compose
   - Connection pooling
   - Database migrations
   - Transaction management
+
+- [ ] **Redis Streams: core messaging**
+  - Message production and consumption
+  - Consumer groups
+  - Message acknowledgement
+  - Trace context propagation
+
+- [ ] **Redis Streams: reliability**
+  - Pending message recovery
+  - Idempotency
+  - Dead-letter queues
 
 - [ ] **S3-compatible storage**
   - Object upload and retrieval
   - Configurable endpoints
   - Error handling and retry policies
 
-- [ ] **Project generation**
-  - Evaluate Copier integration
-  - Configurable infrastructure capabilities
-  - Versioned templates
-  - Template lifecycle management
+Authentication and authorization are deferred until a service requires them.
+
+## Optional Capabilities
+
+Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible storage should be easy to include in or remove from a service:
+
+- Each capability lives in its own module with its own configuration.
+- Capabilities do not depend on each other.
+- Capabilities are connected only in the application startup code.
+
+**Open decision:** how a new service selects its capabilities. Options include manually removing unused modules, Cargo features, or a project generator such as Copier. Decide after implementing the first optional capability, and adopt a generator only if manual removal proves insufficient.
+
+## Developer Experience
+
+The commands below are planned and will be introduced with their milestones. Until then, use `cargo` directly.
+
+### Supported platforms
+
+| Platform | Environment |
+|---|---|
+| Linux | Native |
+| macOS | Native, Intel and Apple Silicon |
+| Windows | WSL 2 |
+
+Native Windows shells are not supported. On Windows, clone the repository inside the WSL filesystem rather than under `/mnt/c`, where file access is slower.
+
+To keep behaviour the same on every platform:
+
+- Keep the `Makefile` compatible with GNU Make 3.81, the version included with macOS.
+- Avoid options specific to GNU or BSD command-line tools in scripts.
+- Enforce LF line endings through `.gitattributes`.
+- Use container images that support both `amd64` and `arm64`.
+
+### Commands
+
+The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent.
+
+| Command | Purpose | Milestone |
+|---|---|---|
+| `make run` | Run the service with Cargo | Quality gates |
+| `make test` | Run unit tests | Quality gates |
+| `make lint` | Check formatting and run Clippy | Quality gates |
+| `make check` | Run the same checks as continuous integration | Quality gates |
+| `make docker-build` | Build the container image | Deployment |
+| `make up` / `make down` | Start or stop the containerized service | Deployment |
+| `make test-integration` | Run integration tests | Deployment |
+| `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
+
+### Local workflow
+
+For daily development, run dependencies in Docker Compose and the service with `make run`. This keeps incremental builds fast and debugging simple. Use `make up` to verify the container itself.
+
+- Docker is not required until a service uses a containerized dependency.
+- Each capability adds its own Docker Compose service with a health check, so it can be removed independently.
 
 ## Cross-Language Consistency
 
@@ -170,6 +232,8 @@ RMT, GMT, and PMT should share common operational contracts for:
 - Messaging and resilience
 - Security
 - Testing and deployment
+
+These contracts are not yet defined. RMT will help define them: each milestone should document the contract it introduces, drawing on existing applications where useful. GMT and PMT can then be aligned with the agreed contracts.
 
 Each template should implement these contracts using established libraries, conventions, and features appropriate to its language.
 
