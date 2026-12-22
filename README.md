@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first two milestones are complete: a minimal HTTP service that responds to `GET /`, and quality gates that developers and continuous integration both run through the `Makefile`. Later milestones are listed in the [roadmap](#roadmap).
+The first three milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, and [configuration](#configuration) through validated environment variables. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -89,6 +89,43 @@ make test
 
 Write the first test in a `#[cfg(test)]` module in `src/main.rs` before implementing the handler. Send `GET /` through the Axum router in memory so the test can run without binding a port. Verify the response status, content type, and exact response body.
 
+## Configuration
+
+The service reads its settings from environment variables once, at startup. It starts without any of them set.
+
+| Variable | Valid values | Default |
+|---|---|---|
+| `HTTP_HOST` | An IPv4 or IPv6 address, such as `0.0.0.0` or `::1`. Hostnames, including `localhost`, are invalid. | `127.0.0.1` |
+| `HTTP_PORT` | A whole number from 1 to 65535 | `8080` |
+
+Every setting follows the same rules:
+
+- Only an absent variable gets its default. An empty value is invalid, and so is one with surrounding whitespace.
+- If any value is invalid, the service exits with code 1 before it opens a port.
+- The error on stderr lists every invalid variable and the format it expects. It never shows the rejected value, which may be secret.
+
+```text
+invalid configuration:
+  HTTP_HOST: must be an IPv4 or IPv6 address
+  HTTP_PORT: must be a whole number from 1 to 65535
+```
+
+Name a new variable after the capability it configures, not after the service: see [ADR 0001](docs/adr/0001-environment-variable-names.md).
+
+### Local values
+
+To keep local settings between runs, copy the example and edit it:
+
+```sh
+cp .env.example .env
+```
+
+`make run` loads `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
+
+Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops `make run` with the line number. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. Docker Compose does interpret those characters, so avoid them in values that both will read.
+
+Add each new setting to `.env.example` with a value that is safe to publish.
+
 ## Roadmap
 
 Implement each milestone independently while preserving existing functionality.
@@ -103,7 +140,7 @@ Implement each milestone independently while preserving existing functionality.
   - Formatting and linting
   - Dependency and vulnerability scanning
 
-- [ ] **Configuration**
+- [x] **Configuration**
   - Environment-based configuration
   - Sensible defaults
   - Configuration validation
