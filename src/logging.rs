@@ -16,9 +16,21 @@ pub struct RequestIds {
 
 /// Logs everything up to `level`, from the service and its libraries, as flat JSON on stdout.
 ///
-/// Call once, at startup.
+/// Also installs [`report_panics`]. Call once, at startup.
 pub fn init(level: Level) {
     subscriber(level, std::io::stdout).init();
+    report_panics();
+}
+
+/// Logs every panic in the process as one line, instead of Rust's plain text on stderr.
+///
+/// During a request the line has its IDs, because the panicking code runs inside its span.
+pub fn report_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        let error = panic.payload_as_str().unwrap_or("unknown panic");
+        let location = panic.location().map(ToString::to_string);
+        tracing::error!(error, location, "panic");
+    }));
 }
 
 /// The same logs as [`init`], written to `writer`.
