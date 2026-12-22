@@ -1,52 +1,67 @@
 use std::{
     ffi::OsString,
-    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
+use tracing::Level;
+
 const HTTP_HOST: &str = "HTTP_HOST";
 const HTTP_PORT: &str = "HTTP_PORT";
+const LOG_LEVEL: &str = "LOG_LEVEL";
 
 /// Settings read once at startup.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     pub http_address: SocketAddr,
+    pub log_level: Level,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             http_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+            log_level: Level::INFO,
         }
     }
 }
 
 impl Config {
     /// Reads settings through `lookup`, which returns `None` for an absent variable.
-    pub fn load(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, ConfigError> {
-        let default = Self::default().http_address;
+    /// Fails with every invalid setting found.
+    pub fn load(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, Vec<InvalidSetting>> {
+        let default = Self::default();
         let host = read(
             HTTP_HOST,
             lookup(HTTP_HOST),
-            default.ip(),
+            default.http_address.ip(),
             "must be an IPv4 or IPv6 address",
             parse_host,
         );
         let port = read(
             HTTP_PORT,
             lookup(HTTP_PORT),
-            default.port(),
+            default.http_address.port(),
             "must be a whole number from 1 to 65535",
             parse_port,
         );
 
-        match (host, port) {
-            (Ok(host), Ok(port)) => Ok(Self {
+        let level = read(
+            LOG_LEVEL,
+            lookup(LOG_LEVEL),
+            default.log_level,
+            "must be error, warn, info, debug or trace",
+            parse_level,
+        );
+
+        match (host, port, level) {
+            (Ok(host), Ok(port), Ok(log_level)) => Ok(Self {
                 http_address: SocketAddr::new(host, port),
+                log_level,
             }),
-            (host, port) => Err(ConfigError(
-                [host.err(), port.err()].into_iter().flatten().collect(),
-            )),
+            (host, port, level) => Err([host.err(), port.err(), level.err()]
+                .into_iter()
+                .flatten()
+                .collect()),
         }
     }
 }
@@ -80,43 +95,52 @@ fn parse_port(value: &str) -> Option<u16> {
     value.parse().ok().filter(|port| *port != 0)
 }
 
-/// Every invalid setting found. Never holds the rejected values, which may be secret.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ConfigError(Vec<InvalidSetting>);
-
-#[derive(Debug, PartialEq, Eq)]
-struct InvalidSetting {
-    name: &'static str,
-    expected: &'static str,
+fn parse_level(value: &str) -> Option<Level> {
+    // `Level::from_str` also accepts other cases and numbers.
+    match value {
+        "error" => Some(Level::ERROR),
+        "warn" => Some(Level::WARN),
+        "info" => Some(Level::INFO),
+        "debug" => Some(Level::DEBUG),
+        "trace" => Some(Level::TRACE),
+        _ => None,
+    }
 }
 
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid configuration:")?;
-        for InvalidSetting { name, expected } in &self.0 {
-            write!(f, "\n  {name}: {expected}")?;
-        }
-        Ok(())
-    }
+/// Never holds the rejected value, which may be secret.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvalidSetting {
+    pub name: &'static str,
+    pub expected: &'static str,
 }
 
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, ffi::OsString};
 
-    use super::Config;
+    use tracing::Level;
+
+    use super::{Config, InvalidSetting};
 
     const HOST_ERROR: &str = "HTTP_HOST: must be an IPv4 or IPv6 address";
     const PORT_ERROR: &str = "HTTP_PORT: must be a whole number from 1 to 65535";
+    const LEVEL_ERROR: &str = "LOG_LEVEL: must be error, warn, info, debug or trace";
 
-    fn load(variables: &[(&str, &str)]) -> Result<Config, String> {
+    fn load(variables: &[(&str, &str)]) -> Result<Config, Vec<String>> {
         Config::load(|name| {
             variables
                 .iter()
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| OsString::from(value))
         })
-        .map_err(|error| error.to_string())
+        .map_err(describe)
+    }
+
+    fn describe(invalid: Vec<InvalidSetting>) -> Vec<String> {
+        invalid
+            .iter()
+            .map(|setting| format!("{}: {}", setting.name, setting.expected))
+            .collect()
     }
 
     fn address(variables: &[(&str, &str)]) -> String {
@@ -150,7 +174,7 @@ mod tests {
         for value in ["", " ", "localhost", " 127.0.0.1", "127.0.0.1:80", "[::1]"] {
             assert_eq!(
                 load(&[("HTTP_HOST", value)]),
-                Err(format!("invalid configuration:\n  {HOST_ERROR}")),
+                Err(vec![HOST_ERROR.to_owned()]),
                 "{value:?}"
             );
         }
@@ -163,7 +187,32 @@ mod tests {
         ] {
             assert_eq!(
                 load(&[("HTTP_PORT", value)]),
-                Err(format!("invalid configuration:\n  {PORT_ERROR}")),
+                Err(vec![PORT_ERROR.to_owned()]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_level_defaults_to_info_and_accepts_every_level() {
+        assert_eq!(load(&[]).unwrap().log_level, Level::INFO);
+        for (value, level) in [
+            ("error", Level::ERROR),
+            ("warn", Level::WARN),
+            ("info", Level::INFO),
+            ("debug", Level::DEBUG),
+            ("trace", Level::TRACE),
+        ] {
+            assert_eq!(load(&[("LOG_LEVEL", value)]).unwrap().log_level, level);
+        }
+    }
+
+    #[test]
+    fn invalid_log_levels_are_rejected() {
+        for value in ["", " info", "info ", "INFO", "Info", "off", "3", "rmt=info"] {
+            assert_eq!(
+                load(&[("LOG_LEVEL", value)]),
+                Err(vec![LEVEL_ERROR.to_owned()]),
                 "{value:?}"
             );
         }
@@ -174,21 +223,22 @@ mod tests {
     fn non_unicode_values_are_rejected() {
         use std::os::unix::ffi::OsStringExt;
 
-        let error = Config::load(|_| Some(OsString::from_vec(vec![0xff]))).unwrap_err();
+        let invalid = Config::load(|_| Some(OsString::from_vec(vec![0xff]))).unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            format!("invalid configuration:\n  {HOST_ERROR}\n  {PORT_ERROR}")
-        );
+        assert_eq!(describe(invalid), [HOST_ERROR, PORT_ERROR, LEVEL_ERROR]);
     }
 
     #[test]
     fn every_invalid_variable_is_reported() {
         assert_eq!(
-            load(&[("HTTP_HOST", "localhost"), ("HTTP_PORT", "http")]),
-            Err(format!(
-                "invalid configuration:\n  {HOST_ERROR}\n  {PORT_ERROR}"
-            ))
+            load(&[
+                ("HTTP_HOST", "localhost"),
+                ("HTTP_PORT", "http"),
+                ("LOG_LEVEL", "INFO"),
+            ]),
+            Err([HOST_ERROR, PORT_ERROR, LEVEL_ERROR]
+                .map(str::to_owned)
+                .to_vec())
         );
     }
 

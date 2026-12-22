@@ -1,0 +1,226 @@
+//! The compiled program: what it logs and how it exits.
+
+mod common;
+
+use std::{
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use common::log_lines;
+use serde_json::Value;
+
+const START_ATTEMPTS: usize = 5;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The service with only the given variables set.
+fn service(variables: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rmt"));
+    command.env_clear().envs(variables.iter().copied());
+    command
+}
+
+fn assert_startup_failure(output: &Output) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn every_invalid_variable_is_logged_before_a_port_is_opened() {
+    // The port is taken, so trying to open it would add a line.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+
+    let output = service(&[
+        ("HTTP_HOST", "secret-host"),
+        ("HTTP_PORT", &port),
+        ("LOG_LEVEL", "secret-level"),
+    ])
+    .output()
+    .unwrap();
+
+    assert_startup_failure(&output);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, variable, expected) in [
+        (&lines[0], "HTTP_HOST", "must be an IPv4 or IPv6 address"),
+        (
+            &lines[1],
+            "LOG_LEVEL",
+            "must be error, warn, info, debug or trace",
+        ),
+    ] {
+        assert_eq!(line["level"], "ERROR");
+        assert_eq!(line["message"], "invalid configuration");
+        assert_eq!(line["variable"], variable);
+        assert_eq!(line["expected"], expected);
+    }
+}
+
+#[test]
+fn a_port_that_cannot_be_opened_is_logged() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+
+    let output = service(&[("HTTP_PORT", &address.port().to_string())])
+        .output()
+        .unwrap();
+
+    assert_startup_failure(&output);
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["level"], "ERROR");
+    assert_eq!(lines[0]["message"], "cannot open port");
+    assert_eq!(lines[0]["address"], address.to_string());
+    let error = lines[0]["error"].as_str().unwrap();
+    assert!(error.contains("in use"), "{error}");
+}
+
+/// Stops the service when dropped, so that a failing test does not leave it running.
+struct Running(Child);
+
+impl Running {
+    fn stop(&mut self) {
+        // Fails only if the service has already exited.
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+
+    fn stop_and_read(mut self) -> (Vec<Value>, String) {
+        self.stop();
+        let (mut stdout, mut stderr) = (Vec::new(), String::new());
+        let child = &mut self.0;
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (log_lines(&stdout), stderr)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Sends `GET /` over a real connection.
+fn get_root(address: SocketAddr) -> io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+/// Waits until the service answers. Returns `None` if it exits first.
+fn first_response(service: &mut Running, address: SocketAddr) -> Option<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if service.0.try_wait().unwrap().is_some() {
+            return None;
+        }
+        match get_root(address) {
+            Ok(response) => return Some(response),
+            Err(error) => assert!(Instant::now() < deadline, "no response: {error}"),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Starts the service on a free port, sends it one request and stops it.
+/// Returns its address and log lines.
+///
+/// Another process can take the port before the service opens it. Only then, retries.
+fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
+    for _ in 0..START_ATTEMPTS {
+        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let mut running = Running(
+            service(variables)
+                .env("HTTP_PORT", address.port().to_string())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+
+        let response = first_response(&mut running, address);
+        let (lines, stderr) = running.stop_and_read();
+
+        // Checked before the response, which could be from the process that took the port.
+        let port_taken = lines.iter().any(|line| {
+            line["message"] == "cannot open port"
+                && line["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("in use"))
+        });
+        if port_taken {
+            continue;
+        }
+        let response = response.unwrap_or_else(|| panic!("did not start: {lines:?} {stderr}"));
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\nHello, world!"), "{response}");
+        assert_eq!(stderr, "");
+        return (address, lines);
+    }
+    panic!("no free port after {START_ATTEMPTS} attempts");
+}
+
+fn assert_only_listening_line(address: SocketAddr, lines: &[Value]) {
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["level"], "INFO");
+    assert_eq!(lines[0]["message"], "listening");
+    assert_eq!(lines[0]["address"], address.to_string());
+}
+
+#[test]
+fn a_normal_start_logs_the_listening_address() {
+    let (address, lines) = serve_one_request(&[]);
+
+    assert_only_listening_line(address, &lines);
+}
+
+#[test]
+fn log_level_hides_less_severe_lines() {
+    for level in ["error", "warn"] {
+        let (_, lines) = serve_one_request(&[("LOG_LEVEL", level)]);
+
+        assert!(lines.is_empty(), "{level}: {lines:?}");
+    }
+}
+
+#[test]
+fn log_level_applies_to_libraries() {
+    let (_, lines) = serve_one_request(&[("LOG_LEVEL", "trace")]);
+
+    assert!(
+        lines.iter().any(|line| {
+            line["level"] == "TRACE" && line["target"].as_str().unwrap().starts_with("axum")
+        }),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn rust_log_has_no_effect() {
+    for value in ["trace", "off"] {
+        let (address, lines) = serve_one_request(&[("RUST_LOG", value)]);
+
+        assert_only_listening_line(address, &lines);
+    }
+}

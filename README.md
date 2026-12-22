@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first three milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, and [configuration](#configuration) through validated environment variables. Later milestones are listed in the [roadmap](#roadmap).
+The first three milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, and [configuration](#configuration) through validated environment variables. [Structured logging and error handling](#logging) is in progress. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -97,17 +97,17 @@ The service reads its settings from environment variables once, at startup. It s
 |---|---|---|
 | `HTTP_HOST` | An IPv4 or IPv6 address, such as `0.0.0.0` or `::1`. Hostnames, including `localhost`, are invalid. | `127.0.0.1` |
 | `HTTP_PORT` | A whole number from 1 to 65535 | `8080` |
+| `LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`, in lower case | `info` |
 
 Every setting follows the same rules:
 
 - Only an absent variable gets its default. An empty value is invalid, and so is one with surrounding whitespace.
 - If any value is invalid, the service exits with code 1 before it opens a port.
-- The error on stderr lists every invalid variable and the format it expects. It never shows the rejected value, which may be secret.
+- Each invalid variable is [logged](#logging) on its own `ERROR` line, with its name in `variable` and the format it needs in `expected`. The rejected value, which may be secret, is never logged.
 
-```text
-invalid configuration:
-  HTTP_HOST: must be an IPv4 or IPv6 address
-  HTTP_PORT: must be a whole number from 1 to 65535
+```json
+{"level":"ERROR","service":"rmt","target":"rmt","timestamp":"2026-12-22T12:00:00.000000Z","expected":"must be an IPv4 or IPv6 address","message":"invalid configuration","variable":"HTTP_HOST"}
+{"level":"ERROR","service":"rmt","target":"rmt","timestamp":"2026-12-22T12:00:00.000010Z","expected":"must be a whole number from 1 to 65535","message":"invalid configuration","variable":"HTTP_PORT"}
 ```
 
 Name a new variable after the capability it configures, not after the service: see [ADR 0001](docs/adr/0001-environment-variable-names.md).
@@ -122,9 +122,33 @@ cp .env.example .env
 
 `make run` loads `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
 
-Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops `make run` with the line number. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. Docker Compose does interpret those characters, so avoid them in values that both will read.
+Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops `make run` with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. Docker Compose does interpret those characters, so avoid them in values that both will read.
 
 Add each new setting to `.env.example` with a value that is safe to publish.
+
+## Logging
+
+The service logs to stdout, from the moment it starts, as one flat JSON object per line. There is no other format. Every line has these fields:
+
+| Field | Value |
+|---|---|
+| `timestamp` | When the line was written, in RFC 3339 and UTC |
+| `level` | `ERROR`, `WARN`, `INFO`, `DEBUG` or `TRACE` |
+| `message` | What happened |
+| `service` | The Cargo package name |
+| `target` | The module that wrote the line |
+
+A line can have more fields, also top-level and in `snake_case`:
+
+| Event | Level | `message` | Extra fields |
+|---|---|---|---|
+| The service is ready | `INFO` | `listening` | `address` |
+| A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
+| The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
+
+After either error the service exits with code 1 and prints nothing on stderr.
+
+`LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect.
 
 ## Roadmap
 

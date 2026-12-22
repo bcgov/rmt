@@ -1,4 +1,5 @@
 mod config;
+mod logging;
 
 use std::process::ExitCode;
 
@@ -7,18 +8,40 @@ use axum::{Router, routing::get};
 use config::Config;
 
 #[tokio::main]
-async fn main() -> std::io::Result<ExitCode> {
+async fn main() -> ExitCode {
     let config = match Config::load(|name| std::env::var_os(name)) {
         Ok(config) => config,
-        Err(error) => {
-            eprintln!("{error}");
-            return Ok(ExitCode::FAILURE);
+        Err(invalid) => {
+            logging::init(Config::default().log_level);
+            for setting in invalid {
+                tracing::error!(
+                    variable = setting.name,
+                    expected = setting.expected,
+                    "invalid configuration"
+                );
+            }
+            return ExitCode::FAILURE;
         }
     };
 
-    let listener = tokio::net::TcpListener::bind(config.http_address).await?;
-    axum::serve(listener, router()).await?;
-    Ok(ExitCode::SUCCESS)
+    logging::init(config.log_level);
+
+    let address = config.http_address;
+    let listener = match tokio::net::TcpListener::bind(address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(%address, %error, "cannot open port");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    tracing::info!(%address, "listening");
+
+    if let Err(error) = axum::serve(listener, router()).await {
+        tracing::error!(%error, "server stopped");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn router() -> Router {

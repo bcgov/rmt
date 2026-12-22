@@ -1,13 +1,14 @@
 //! `scripts/with-env.sh`, which `make run` uses to load `.env`.
 
+mod common;
+
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
-const PORT_ERROR: &str =
-    "invalid configuration:\n  HTTP_PORT: must be a whole number from 1 to 65535\n";
+use common::log_lines;
 
 /// Writes an env file for one test. `test` must be unique, because tests run in parallel.
 fn env_file(test: &str, content: &str) -> PathBuf {
@@ -23,6 +24,7 @@ fn run(file: &Path, command: &[&str]) -> Output {
         .arg(file)
         .args(command)
         .env_remove("HTTP_HOST")
+        .env_remove("LOG_LEVEL")
         .env("HTTP_PORT", "9000")
         .output()
         .unwrap()
@@ -88,7 +90,10 @@ fn service_rejects_padded_values() {
         );
 
         assert_eq!(output.status.code(), Some(1), "{value:?}");
-        assert_eq!(String::from_utf8(output.stderr).unwrap(), PORT_ERROR);
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let lines = log_lines(&output.stdout);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["variable"], "HTTP_PORT");
     }
 }
 
