@@ -5,8 +5,9 @@ CARGO_DENY_VERSION := 0.22.3
 
 .PHONY: run test lint deny check
 
+# Values in .env override the shell's. Only this target reads the file.
 run:
-	cargo run --locked
+	set -a; if [ -f .env ]; then . ./.env; fi; set +a; cargo run --locked
 
 test:
 	cargo test --locked

@@ -1,9 +1,24 @@
+mod config;
+
+use std::process::ExitCode;
+
 use axum::{Router, routing::get};
 
+use config::Config;
+
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8080)).await?;
-    axum::serve(listener, router()).await
+async fn main() -> std::io::Result<ExitCode> {
+    let config = match Config::load(|name| std::env::var_os(name)) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let listener = tokio::net::TcpListener::bind(config.http_address).await?;
+    axum::serve(listener, router()).await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn router() -> Router {
