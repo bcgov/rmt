@@ -102,7 +102,7 @@ impl fmt::Display for ConfigError {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
+    use std::{cell::RefCell, ffi::OsString};
 
     use super::Config;
 
@@ -200,9 +200,17 @@ mod tests {
             .map(|line| line.split_once('=').expect("line should be KEY=value"))
             .collect();
 
-        let mut names: Vec<&str> = variables.iter().map(|(name, _)| *name).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["HTTP_HOST", "HTTP_PORT"]);
+        let requested = RefCell::new(Vec::new());
+        Config::load(|name| {
+            requested.borrow_mut().push(name.to_owned());
+            None
+        })
+        .unwrap();
+        let mut requested = requested.into_inner();
+        requested.sort_unstable();
+        let mut listed: Vec<&str> = variables.iter().map(|(name, _)| *name).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, requested);
         assert_eq!(load(&variables), Ok(Config::default()));
     }
 }

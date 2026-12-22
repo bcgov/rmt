@@ -7,7 +7,7 @@ CARGO_DENY_VERSION := 0.22.3
 
 # Values in .env override the shell's. Only this target reads the file.
 run:
-	set -a; if [ -f .env ]; then . ./.env; fi; set +a; cargo run --locked
+	sh scripts/with-env.sh .env cargo run --locked
 
 test:
 	cargo test --locked

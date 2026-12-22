@@ -120,7 +120,9 @@ To keep local settings between runs, copy the example and edit it:
 cp .env.example .env
 ```
 
-`make run` loads `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it. Keep it to comments and plain `KEY=value` lines, so that the shell and Docker Compose read it the same way.
+`make run` loads `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
+
+Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops `make run` with the line number. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. Docker Compose does interpret those characters, so avoid them in values that both will read.
 
 Add each new setting to `.env.example` with a value that is safe to publish.
 
