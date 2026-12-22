@@ -84,6 +84,7 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
     use tracing::{Level, subscriber::DefaultGuard};
+    use uuid::{Uuid, Variant, Version};
 
     use super::{log_lines::log_lines, logging, router, routes, with_middleware};
 
@@ -185,16 +186,10 @@ mod tests {
 
     /// Checks for a full lower-case UUID v7.
     fn assert_generated(id: &str) {
-        let shape: String = id
-            .chars()
-            .map(|c| match c {
-                '0'..='9' | 'a'..='f' => 'x',
-                other => other,
-            })
-            .collect();
-        assert_eq!(shape, "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", "{id}");
-        assert_eq!(&id[14..15], "7", "{id}");
-        assert!(["8", "9", "a", "b"].contains(&&id[19..20]), "{id}");
+        let uuid = Uuid::parse_str(id).unwrap_or_else(|error| panic!("{error}: {id}"));
+        assert_eq!(uuid.get_version(), Some(Version::SortRand), "{id}");
+        assert_eq!(uuid.get_variant(), Variant::RFC4122, "{id}");
+        assert_eq!(uuid.hyphenated().to_string(), id);
     }
 
     #[tokio::test]
@@ -378,19 +373,21 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_or_repeated_correlation_id_is_replaced_and_not_logged() {
         let logs = Logs::capture(Level::TRACE);
-        let too_long = "x".repeat(129);
+        // Not hexadecimal, so a generated ID can never contain it.
+        const MARKER: &str = "rejected_marker";
+        let too_long = format!("{MARKER:x<129}");
 
         for values in [
             &[&b""[..]][..],
-            &[b"bad value"],
-            &[b"bad,value"],
-            &[b"bad/value"],
-            &[b"bad\"value"],
-            &[b"bad\xc3\xa9"],
-            &[b"bad\xff"],
+            &[b"rejected_marker value"],
+            &[b"rejected_marker,value"],
+            &[b"rejected_marker/value"],
+            &[b"rejected_marker\"value"],
+            &[b"rejected_marker\xc3\xa9"],
+            &[b"rejected_marker\xff"],
             &[too_long.as_bytes()],
-            &[b"bad-1", b"bad-2"],
-            &[b"bad", b"bad"],
+            &[b"rejected_marker-1", b"rejected_marker-2"],
+            &[b"rejected_marker", b"rejected_marker"],
         ] {
             let mut request = request("GET", "/");
             for value in values {
@@ -404,10 +401,12 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{values:?}");
             let id = header(&response, "x-correlation-id");
             assert_generated(id);
-            for line in logs.take() {
+            let lines = logs.take();
+            let requests = lines.iter().filter(|line| line["message"] == "request");
+            assert_eq!(requests.count(), 1, "{lines:?}");
+            for line in lines {
                 assert_eq!(line["correlation_id"], id);
-                let line = line.to_string();
-                assert!(!line.contains("bad") && !line.contains("xxx"), "{line}");
+                assert!(!line.to_string().contains(MARKER), "{line}");
             }
         }
     }

@@ -83,7 +83,7 @@ X-Correlation-ID: 01a29f82-de98-708f-9998-7f63aa66a394
 Hello, world!
 ```
 
-The [IDs](#request-and-correlation-ids) differ on every request.
+Every request receives a new [request ID](#request-and-correlation-ids). A valid correlation ID from the caller is preserved.
 
 ### Test
 
