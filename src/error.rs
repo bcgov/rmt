@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    body::Body,
+    body::{Body, HttpBody},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -63,25 +63,48 @@ impl IntoResponse for Error {
     }
 }
 
-/// If `response` came from an [`Error`], gives it an RFC 9457 body and returns the error.
+/// Gives `response` an RFC 9457 body if it came from an [`Error`], which is returned, or if it is
+/// an error response with an empty body.
 pub fn write_body(response: &mut Response, request_id: &str) -> Option<Arc<Error>> {
-    let error = response.extensions_mut().remove::<Arc<Error>>()?;
-    let status = error.status();
+    let error = response.extensions_mut().remove::<Arc<Error>>();
+    let status = match &error {
+        Some(error) => error.status(),
+        None => {
+            let status = response.status();
+            let is_error = status.is_client_error() || status.is_server_error();
+            if !is_error || !has_empty_body(response) {
+                return None;
+            }
+            status
+        }
+    };
+    // Every `Error` has a standard phrase, but a handler can return any status.
+    let title = status.canonical_reason()?;
     let mut body = json!({
-        "title": status.canonical_reason(),
+        "title": title,
         "status": status.as_u16(),
         "request_id": request_id,
     });
-    if let Error::NotFound {
+    if let Some(Error::NotFound {
         detail: Some(detail),
-    } = &*error
+    }) = error.as_deref()
     {
         body["detail"] = detail.as_str().into();
     }
     *response.body_mut() = Body::from(body.to_string());
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/problem+json"),
     );
-    Some(error)
+    // Axum sets the length of the new body, but only if there is none.
+    headers.remove(header::CONTENT_LENGTH);
+    error
+}
+
+/// Only if the body is known to be empty: a streamed body may have content.
+fn has_empty_body(response: &Response) -> bool {
+    // A HEAD response can have its body already removed, but its length still describes it.
+    let length = response.headers().get(header::CONTENT_LENGTH);
+    response.body().size_hint().exact() == Some(0) && length.is_none_or(|length| length == "0")
 }

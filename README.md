@@ -201,7 +201,7 @@ Every panic logs one `ERROR` line, with the panic message in `error` and its sou
 
 ## Error responses
 
-Unknown paths, wrong methods, and handlers that return an `Error` or panic all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
+Unknown paths, wrong methods, handlers that return an `Error` or panic, and 4xx or 5xx responses with an empty body all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
 
 ```json
 {"request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","status":404,"title":"Not Found"}
@@ -232,7 +232,12 @@ async fn greeting() -> Result<String, Error> {
 
 The client learns nothing about the cause of a 500, which is only in the `error` field of the [request line](#request-lines).
 
-A bare `StatusCode` returned by a handler, or an Axum extractor that rejects its input, does not get this format. Return an `Error` instead, and add a variant when a route needs another status.
+A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, also gets this format, and keeps its other headers. Prefer `Error`, and add a variant when a route needs another status: it records the cause of a 500, while the request line of a bare 500 has no `error` field.
+
+These error responses are sent unchanged:
+
+- A response that already has a body, including the plain text of an Axum extractor that rejects its input.
+- A status without a standard phrase, such as 499, because it has no `title`.
 
 ## Roadmap
 
