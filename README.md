@@ -167,7 +167,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - The level is `ERROR` for a 5xx status and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
-- `error` is present only when a handler returned an unexpected error or panicked. It has the full chain of causes, outermost first, separated by `: `. There is no separate line for the error.
+- `error` is present only when a handler returned an unexpected error or panicked. It has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
 - `path` leaves out the query string. The query string, headers and bodies are not in the line, because they may hold secrets.
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.

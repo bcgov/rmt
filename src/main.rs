@@ -7,15 +7,15 @@ mod request_log;
 #[path = "../tests/common/log_lines.rs"]
 mod log_lines;
 
-use std::process::ExitCode;
+use std::{net::SocketAddr, process::ExitCode};
 
 use axum::{Router, middleware, routing::get};
 
 use config::Config;
 use error::Error;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Not `#[tokio::main]`, which builds the runtime first: a panic there would not be logged.
+fn main() -> ExitCode {
     let config = match Config::load(|name| std::env::var_os(name)) {
         Ok(config) => config,
         Err(invalid) => {
@@ -33,7 +33,14 @@ async fn main() -> ExitCode {
 
     logging::init(config.log_level);
 
-    let address = config.http_address;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the async runtime should start")
+        .block_on(serve(config.http_address))
+}
+
+async fn serve(address: SocketAddr) -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
