@@ -3,14 +3,15 @@
 mod common;
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Output, Stdio},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
 
-use common::log_lines;
+use common::{SERVICE, log_lines};
 use serde_json::Value;
 
 const START_ATTEMPTS: usize = 5;
@@ -18,12 +19,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter than `START_TIMEOUT`, so that a silent process on the port does not hide
 /// that the service has exited.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a service that could not open its port has to exit.
-const EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// The service with only the given variables set.
 fn service(variables: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rmt"));
+    let mut command = Command::new(SERVICE);
     command.env_clear().envs(variables.iter().copied());
     command
 }
@@ -90,33 +89,77 @@ fn a_port_that_cannot_be_opened_is_logged() {
     assert!(is_port_taken(&lines[0]), "{lines:?}");
 }
 
-/// Stops the service when dropped, so that a failing test does not leave it running.
-struct Running(Child);
+/// A started service. Stops when dropped, so that a failing test does not leave it running.
+struct Running {
+    child: Child,
+    stdout: Receiver<String>,
+    /// Lines already received from `stdout`.
+    read: Vec<String>,
+}
 
 impl Running {
+    fn start(variables: &[(&str, &str)], port: u16) -> Self {
+        let mut child = service(variables)
+            .env("HTTP_PORT", port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Read on a thread, because reading a pipe has no timeout.
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stdout.lines() {
+                if sender.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdout: receiver,
+            read: Vec::new(),
+        }
+    }
+
+    /// Returns `false` if the service exits first.
+    fn wait_until_listening(&mut self) -> bool {
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            match self
+                .stdout
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(line) => {
+                    let listening = line.contains(r#""message":"listening""#);
+                    self.read.push(line);
+                    if listening {
+                        return true;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => panic!("no listening line: {:?}", self.read),
+            }
+        }
+    }
+
     fn stop(&mut self) {
         // Fails only if the service has already exited.
-        let _ = self.0.kill();
-        self.0.wait().unwrap();
+        let _ = self.child.kill();
+        self.child.wait().unwrap();
     }
 
     fn stop_and_read(mut self) -> (Vec<Value>, String) {
         self.stop();
-        let (mut stdout, mut stderr) = (Vec::new(), String::new());
-        let child = &mut self.0;
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_end(&mut stdout)
-            .unwrap();
-        child
+        self.read.extend(self.stdout.iter());
+        let mut stderr = String::new();
+        self.child
             .stderr
             .take()
             .unwrap()
             .read_to_string(&mut stderr)
             .unwrap();
-        (log_lines(&stdout), stderr)
+        (log_lines(self.read.join("\n").as_bytes()), stderr)
     }
 }
 
@@ -136,21 +179,15 @@ fn get_root(address: SocketAddr) -> io::Result<String> {
     Ok(response)
 }
 
-/// Waits until the service answers. Returns `None` if it exits first.
-fn first_response(service: &mut Running, address: SocketAddr) -> Option<String> {
+/// Waits until the port answers. Returns `None` if the service exits first.
+fn first_response(running: &mut Running, address: SocketAddr) -> Option<String> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
-        if service.0.try_wait().unwrap().is_some() {
+        if running.child.try_wait().unwrap().is_some() {
             return None;
         }
         match get_root(address) {
-            Ok(response) => {
-                // The answer could be from another process that took the port. Then the
-                // service exits, so give it time to.
-                thread::sleep(EXIT_GRACE);
-                let exited = service.0.try_wait().unwrap().is_some();
-                return (!exited).then_some(response);
-            }
+            Ok(response) => return Some(response),
             Err(error) => assert!(Instant::now() < deadline, "no response: {error}"),
         }
         thread::sleep(Duration::from_millis(10));
@@ -162,23 +199,28 @@ fn first_response(service: &mut Running, address: SocketAddr) -> Option<String> 
 ///
 /// Another process can take the port before the service opens it. Only then, retries.
 fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
+    let logs_listening = !variables
+        .iter()
+        .any(|(name, value)| *name == "LOG_LEVEL" && ["error", "warn"].contains(value));
     for _ in 0..START_ATTEMPTS {
         let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())
             .unwrap();
-        let mut running = Running(
-            service(variables)
-                .env("HTTP_PORT", address.port().to_string())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
+        let mut running = Running::start(variables, address.port());
 
-        let response = first_response(&mut running, address);
+        let response = if logs_listening {
+            running
+                .wait_until_listening()
+                .then(|| get_root(address).unwrap())
+        } else {
+            first_response(&mut running, address)
+        };
         let (lines, stderr) = running.stop_and_read();
 
-        if lines.iter().any(is_port_taken) {
+        // Without a listening line, the answer could be from another process that took the
+        // port. That process still answers after the service has stopped.
+        let answered_by_other = !logs_listening && TcpStream::connect(address).is_ok();
+        if answered_by_other || lines.iter().any(is_port_taken) {
             continue;
         }
         let response = response.unwrap_or_else(|| panic!("did not start: {lines:?} {stderr}"));

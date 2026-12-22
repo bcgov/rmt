@@ -8,7 +8,7 @@ use std::{
     process::{Command, Output},
 };
 
-use common::log_lines;
+use common::{SERVICE, log_lines};
 
 /// Writes an env file for one test. `test` must be unique, because tests run in parallel.
 fn env_file(test: &str, content: &str) -> PathBuf {
@@ -84,10 +84,7 @@ fn service_rejects_padded_values() {
         let file = env_file(test, &format!("HTTP_PORT={value}\n"));
 
         // An unusable host stops the service even if the port is wrongly accepted.
-        let output = run(
-            &file,
-            &["env", "HTTP_HOST=192.0.2.1", env!("CARGO_BIN_EXE_rmt")],
-        );
+        let output = run(&file, &["env", "HTTP_HOST=192.0.2.1", SERVICE]);
 
         assert_eq!(output.status.code(), Some(1), "{value:?}");
         assert!(output.stderr.is_empty(), "{output:?}");

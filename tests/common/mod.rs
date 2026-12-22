@@ -1,5 +1,8 @@
 use serde_json::Value;
 
+/// The compiled service. Follows the package name, so renaming the template keeps it working.
+pub const SERVICE: &str = env!(concat!("CARGO_BIN_EXE_", env!("CARGO_PKG_NAME")));
+
 /// Parses the service's stdout, checking what every log line has in common.
 pub fn log_lines(stdout: &[u8]) -> Vec<Value> {
     std::str::from_utf8(stdout)
@@ -35,6 +38,6 @@ fn assert_common_fields(line: &Value) {
         "{line}"
     );
     assert!(!text("message").is_empty(), "{line}");
-    assert_eq!(text("service"), "rmt");
+    assert_eq!(text("service"), env!("CARGO_PKG_NAME"));
     assert!(!text("target").is_empty(), "{line}");
 }
