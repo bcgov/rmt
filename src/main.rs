@@ -37,10 +37,9 @@ async fn main() -> ExitCode {
 
     tracing::info!(%address, "listening");
 
-    if let Err(error) = axum::serve(listener, router()).await {
-        tracing::error!(%error, "server stopped");
-        return ExitCode::FAILURE;
-    }
+    axum::serve(listener, router())
+        .await
+        .expect("axum::serve should never return an error");
     ExitCode::SUCCESS
 }
 

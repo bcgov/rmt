@@ -14,7 +14,12 @@ use common::log_lines;
 use serde_json::Value;
 
 const START_ATTEMPTS: usize = 5;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter than `START_TIMEOUT`, so that a silent process on the port does not hide
+/// that the service has exited.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a service that could not open its port has to exit.
+const EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// The service with only the given variables set.
 fn service(variables: &[(&str, &str)]) -> Command {
@@ -26,6 +31,13 @@ fn service(variables: &[(&str, &str)]) -> Command {
 fn assert_startup_failure(output: &Output) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+fn is_port_taken(line: &Value) -> bool {
+    line["message"] == "cannot open port"
+        && line["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("in use"))
 }
 
 #[test]
@@ -74,10 +86,8 @@ fn a_port_that_cannot_be_opened_is_logged() {
     let lines = log_lines(&output.stdout);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["level"], "ERROR");
-    assert_eq!(lines[0]["message"], "cannot open port");
     assert_eq!(lines[0]["address"], address.to_string());
-    let error = lines[0]["error"].as_str().unwrap();
-    assert!(error.contains("in use"), "{error}");
+    assert!(is_port_taken(&lines[0]), "{lines:?}");
 }
 
 /// Stops the service when dropped, so that a failing test does not leave it running.
@@ -118,8 +128,8 @@ impl Drop for Running {
 
 /// Sends `GET /` over a real connection.
 fn get_root(address: SocketAddr) -> io::Result<String> {
-    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT)?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
@@ -128,13 +138,19 @@ fn get_root(address: SocketAddr) -> io::Result<String> {
 
 /// Waits until the service answers. Returns `None` if it exits first.
 fn first_response(service: &mut Running, address: SocketAddr) -> Option<String> {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + START_TIMEOUT;
     loop {
         if service.0.try_wait().unwrap().is_some() {
             return None;
         }
         match get_root(address) {
-            Ok(response) => return Some(response),
+            Ok(response) => {
+                // The answer could be from another process that took the port. Then the
+                // service exits, so give it time to.
+                thread::sleep(EXIT_GRACE);
+                let exited = service.0.try_wait().unwrap().is_some();
+                return (!exited).then_some(response);
+            }
             Err(error) => assert!(Instant::now() < deadline, "no response: {error}"),
         }
         thread::sleep(Duration::from_millis(10));
@@ -162,14 +178,7 @@ fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
         let response = first_response(&mut running, address);
         let (lines, stderr) = running.stop_and_read();
 
-        // Checked before the response, which could be from the process that took the port.
-        let port_taken = lines.iter().any(|line| {
-            line["message"] == "cannot open port"
-                && line["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains("in use"))
-        });
-        if port_taken {
+        if lines.iter().any(is_port_taken) {
             continue;
         }
         let response = response.unwrap_or_else(|| panic!("did not start: {lines:?} {stderr}"));

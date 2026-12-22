@@ -45,7 +45,7 @@ impl Config {
             parse_port,
         );
 
-        let level = read(
+        let log_level = read(
             LOG_LEVEL,
             lookup(LOG_LEVEL),
             default.log_level,
@@ -53,12 +53,12 @@ impl Config {
             parse_level,
         );
 
-        match (host, port, level) {
+        match (host, port, log_level) {
             (Ok(host), Ok(port), Ok(log_level)) => Ok(Self {
                 http_address: SocketAddr::new(host, port),
                 log_level,
             }),
-            (host, port, level) => Err([host.err(), port.err(), level.err()]
+            (host, port, log_level) => Err([host.err(), port.err(), log_level.err()]
                 .into_iter()
                 .flatten()
                 .collect()),
