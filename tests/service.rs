@@ -73,6 +73,24 @@ fn every_invalid_variable_is_logged_before_a_port_is_opened() {
 }
 
 #[test]
+fn a_panic_before_the_service_listens_is_logged() {
+    // Tokio panics on this value while its runtime is being built.
+    let output = service(&[("TOKIO_WORKER_THREADS", "0")]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["level"], "ERROR");
+    assert_eq!(lines[0]["message"], "panic");
+    let error = lines[0]["error"].as_str().unwrap();
+    assert!(error.contains("TOKIO_WORKER_THREADS"), "{error}");
+    assert!(lines[0]["location"].is_string(), "{lines:?}");
+    assert!(lines[0].get("request_id").is_none(), "{lines:?}");
+    assert!(lines[0].get("correlation_id").is_none(), "{lines:?}");
+}
+
+#[test]
 fn a_port_that_cannot_be_opened_is_logged() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap();

@@ -1,4 +1,5 @@
 mod config;
+mod error;
 mod logging;
 mod request_log;
 
@@ -6,14 +7,15 @@ mod request_log;
 #[path = "../tests/common/log_lines.rs"]
 mod log_lines;
 
-use std::process::ExitCode;
+use std::{net::SocketAddr, process::ExitCode};
 
 use axum::{Router, middleware, routing::get};
 
 use config::Config;
+use error::Error;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Not `#[tokio::main]`, which builds the runtime first: a panic there would not be logged.
+fn main() -> ExitCode {
     let config = match Config::load(|name| std::env::var_os(name)) {
         Ok(config) => config,
         Err(invalid) => {
@@ -31,7 +33,14 @@ async fn main() -> ExitCode {
 
     logging::init(config.log_level);
 
-    let address = config.http_address;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the async runtime should start")
+        .block_on(serve(config.http_address))
+}
+
+async fn serve(address: SocketAddr) -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -58,7 +67,10 @@ fn routes() -> Router {
 
 /// Adds what every route shares, including unknown paths and wrong methods.
 fn with_middleware(routes: Router) -> Router {
-    routes.layer(middleware::from_fn(request_log::log_request))
+    routes
+        .fallback(|| async { Error::NotFound { detail: None } })
+        .method_not_allowed_fallback(|| async { Error::MethodNotAllowed })
+        .layer(middleware::from_fn(request_log::log_request))
 }
 
 async fn greet() -> &'static str {
@@ -68,9 +80,11 @@ async fn greet() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         collections::HashSet,
-        io,
-        sync::{Arc, Mutex},
+        fmt, io,
+        process::Command,
+        sync::{Arc, Mutex, Once},
         time::Duration,
     };
 
@@ -86,7 +100,7 @@ mod tests {
     use tracing::{Level, subscriber::DefaultGuard};
     use uuid::{Uuid, Variant, Version};
 
-    use super::{log_lines::log_lines, logging, router, routes, with_middleware};
+    use super::{error::Error, log_lines::log_lines, logging, router, routes, with_middleware};
 
     /// Collects this thread's log lines. Each test runs on its own thread.
     ///
@@ -133,6 +147,51 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static REPORT_PANICS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Reports this thread's panics as the program does, until dropped.
+    ///
+    /// Panic reporting applies to the whole process, so every other panic keeps Rust's default
+    /// output. Otherwise the failure messages of other tests would be hidden.
+    struct PanicReporting;
+
+    impl PanicReporting {
+        fn start() -> Self {
+            static INSTALL: Once = Once::new();
+            INSTALL.call_once(|| {
+                let default = std::panic::take_hook();
+                logging::report_panics();
+                let report = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |panic| {
+                    if REPORT_PANICS.get() {
+                        report(panic);
+                    } else {
+                        default(panic);
+                    }
+                }));
+            });
+            REPORT_PANICS.set(true);
+            Self
+        }
+    }
+
+    impl Drop for PanicReporting {
+        fn drop(&mut self) {
+            REPORT_PANICS.set(false);
+        }
+    }
+
+    /// Checks for the file, line and column of a panic in this file.
+    fn assert_location(line: &Value) {
+        let location = line["location"].as_str().unwrap();
+        let position = location.strip_prefix(concat!(file!(), ":")).unwrap();
+        let (row, column) = position.split_once(':').unwrap();
+        assert!(row.parse::<u32>().is_ok(), "{location}");
+        assert!(column.parse::<u32>().is_ok(), "{location}");
+    }
+
     /// The real routes, and others that the service does not ship, behind the real middleware.
     fn router_with_test_routes() -> Router {
         with_middleware(
@@ -157,6 +216,30 @@ mod tests {
                     get(|| async { [("x-request-id", "own"), ("x-correlation-id", "own")] }),
                 )
                 .route(
+                    "/no-order",
+                    get(|| async {
+                        Error::NotFound {
+                            detail: Some("There is no order 42.".to_owned()),
+                        }
+                    }),
+                )
+                .route("/unexpected", get(load_order))
+                .route(
+                    "/unexpected-boxed",
+                    get(|| async {
+                        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
+                            Err("secret-text".into());
+                        Ok::<_, Error>(result?)
+                    }),
+                )
+                .route(
+                    "/panic",
+                    get(|| async {
+                        let order = 42;
+                        panic!("secret-order {order} is broken");
+                    }),
+                )
+                .route(
                     "/never",
                     get(|| async {
                         tracing::info!("waiting");
@@ -164,6 +247,28 @@ mod tests {
                     }),
                 ),
         )
+    }
+
+    /// An error with a cause.
+    #[derive(Debug)]
+    struct Caused(&'static str, Option<Box<Caused>>);
+
+    impl fmt::Display for Caused {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Caused {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|cause| cause as _)
+        }
+    }
+
+    async fn load_order() -> Result<(), Error> {
+        let refused = Caused("secret-host refused", None);
+        let unread = Caused("cannot read row", Some(Box::new(refused)));
+        Err(Caused("cannot load order", Some(Box::new(unread))))?
     }
 
     async fn send(router: Router, request: Request<Body>) -> Response<Body> {
@@ -409,5 +514,188 @@ mod tests {
                 assert!(!line.to_string().contains(MARKER), "{line}");
             }
         }
+    }
+
+    /// Checks everything error responses have in common, and returns the body.
+    async fn error_body(response: Response<Body>, status: u16, title: &str) -> Value {
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            header(&response, "content-type"),
+            "application/problem+json"
+        );
+        assert_generated(header(&response, "x-correlation-id"));
+        let request_id = header(&response, "x-request-id").to_owned();
+        let length = header(&response, "content-length").to_owned();
+
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+
+        assert_eq!(length, body.len().to_string());
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["title"], title);
+        assert_eq!(body["status"], status);
+        assert_eq!(body["request_id"], request_id);
+        body
+    }
+
+    fn field_names(body: &Value) -> Vec<&str> {
+        let mut names: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[tokio::test]
+    async fn unknown_paths_and_wrong_methods_return_the_error_format() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let response = send(router(), request("GET", "/unknown")).await;
+        let body = error_body(response, 404, "Not Found").await;
+        assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+
+        let response = send(router(), request("POST", "/")).await;
+        assert_eq!(header(&response, "allow"), "GET,HEAD");
+        let body = error_body(response, 405, "Method Not Allowed").await;
+        assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+    }
+
+    #[tokio::test]
+    async fn detail_is_sent_when_a_handler_writes_one() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let response = send(router_with_test_routes(), request("GET", "/no-order")).await;
+
+        let body = error_body(response, 404, "Not Found").await;
+        assert_eq!(body["detail"], "There is no order 42.");
+        assert_eq!(
+            field_names(&body),
+            ["detail", "request_id", "status", "title"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_error_is_logged_with_its_causes_and_hidden_from_the_client() {
+        let logs = Logs::capture(Level::INFO);
+
+        for (path, causes) in [
+            (
+                "/unexpected",
+                "cannot load order: cannot read row: secret-host refused",
+            ),
+            ("/unexpected-boxed", "secret-text"),
+        ] {
+            let response = send(router_with_test_routes(), request("GET", path)).await;
+
+            let line = logs.take_one();
+            assert_eq!(line["level"], "ERROR");
+            assert_eq!(line["message"], "request");
+            assert_eq!(line["status"], 500);
+            assert_eq!(line["error"], causes);
+            let body = error_body(response, 500, "Internal Server Error").await;
+            assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_unexpected_errors_add_an_error_field() {
+        let logs = Logs::capture(Level::INFO);
+
+        for (method, path) in [("GET", "/"), ("GET", "/unknown"), ("POST", "/")] {
+            send(router(), request(method, path)).await;
+
+            let line = logs.take_one();
+            assert!(line.get("error").is_none(), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_a_handler_returns_an_error_and_is_logged_with_both_ids() {
+        let logs = Logs::capture(Level::ERROR);
+        let router = router_with_test_routes();
+
+        let response = {
+            let _reporting = PanicReporting::start();
+            send(router.clone(), request("GET", "/panic")).await
+        };
+
+        let lines = logs.take();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["message"], "panic");
+        assert_eq!(lines[0]["error"], "secret-order 42 is broken");
+        assert_location(&lines[0]);
+        assert_eq!(lines[1]["message"], "request");
+        assert_eq!(lines[1]["path"], "/panic");
+        assert_eq!(lines[1]["status"], 500);
+        assert_eq!(lines[1]["error"], "the handler panicked");
+        for line in &lines {
+            assert_eq!(line["level"], "ERROR");
+            assert_eq!(line["request_id"], header(&response, "x-request-id"));
+            assert_eq!(
+                line["correlation_id"],
+                header(&response, "x-correlation-id")
+            );
+        }
+        let body = error_body(response, 500, "Internal Server Error").await;
+        assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+
+        let response = send(router, request("GET", "/")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn a_panic_outside_a_request_is_logged_without_ids() {
+        let logs = Logs::capture(Level::ERROR);
+
+        for (panic, error) in [
+            ((|| panic!("broken")) as fn(), "broken"),
+            (|| panic!("broken {}", 42), "broken 42"),
+            (|| std::panic::panic_any(42), "unknown panic"),
+        ] {
+            {
+                let _reporting = PanicReporting::start();
+                std::panic::catch_unwind(panic).unwrap_err();
+            }
+
+            let line = logs.take_one();
+            assert_eq!(line["level"], "ERROR");
+            assert_eq!(line["message"], "panic");
+            assert_eq!(line["error"], error);
+            assert_location(&line);
+            assert!(line.get("request_id").is_none(), "{line}");
+            assert!(line.get("correlation_id").is_none(), "{line}");
+        }
+    }
+
+    /// Runs itself in a child process, because a process cannot read its own stderr.
+    #[test]
+    fn only_panics_that_are_not_reported_print_plain_text() {
+        const CHILD: &str = "PANIC_OUTPUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let logs = Logs::capture(Level::TRACE);
+            let reporting = PanicReporting::start();
+            std::panic::catch_unwind(|| panic!("a reported panic")).unwrap_err();
+            assert_eq!(logs.take_one()["error"], "a reported panic");
+            drop(reporting);
+
+            // What a failing assertion in another test does.
+            std::panic::catch_unwind(|| panic!("a failed assertion")).unwrap_err();
+            assert!(logs.take().is_empty());
+            return;
+        }
+
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("a failed assertion"), "{stderr}");
+        assert!(!stderr.contains("a reported panic"), "{stderr}");
     }
 }

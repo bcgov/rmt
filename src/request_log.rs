@@ -1,15 +1,19 @@
-use std::time::Instant;
+use std::{panic::AssertUnwindSafe, time::Instant};
 
 use axum::{
     extract::Request,
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
+use futures_util::FutureExt;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::logging::{self, RequestIds};
+use crate::{
+    error::{self, Error},
+    logging::{self, RequestIds},
+};
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
@@ -22,12 +26,19 @@ pub async fn log_request(request: Request, next: Next) -> Response {
         request_id: generate_id(),
         correlation_id: accepted_correlation_id(request.headers()).unwrap_or_else(generate_id),
     };
-    let request_id = header_value(&ids.request_id);
-    let correlation_id = header_value(&ids.correlation_id);
+    let RequestIds {
+        request_id,
+        correlation_id,
+    } = ids.clone();
 
     let mut response = async {
         let mut line = RequestLine::start(&request);
-        let response = next.run(request).await;
+        // The panic itself is logged by `logging::report_panics`.
+        let mut response = AssertUnwindSafe(next.run(request))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Error::from("the handler panicked").into_response());
+        line.error = error::write_body(&mut response, &request_id).and_then(|error| error.causes());
         line.status = Some(response.status());
         response
     }
@@ -35,8 +46,8 @@ pub async fn log_request(request: Request, next: Next) -> Response {
     .await;
 
     let headers = response.headers_mut();
-    headers.insert(X_REQUEST_ID, request_id);
-    headers.insert(X_CORRELATION_ID, correlation_id);
+    headers.insert(X_REQUEST_ID, header_value(&request_id));
+    headers.insert(X_CORRELATION_ID, header_value(&correlation_id));
     response
 }
 
@@ -70,6 +81,8 @@ struct RequestLine {
     started: Instant,
     /// `None` until the response is ready.
     status: Option<StatusCode>,
+    /// The causes of an unexpected error.
+    error: Option<String>,
 }
 
 impl RequestLine {
@@ -80,18 +93,26 @@ impl RequestLine {
             path: request.uri().path().to_owned(),
             started: Instant::now(),
             status: None,
+            error: None,
         }
     }
 }
 
 impl Drop for RequestLine {
     fn drop(&mut self) {
-        let Self { method, path, .. } = self;
+        let Self {
+            method,
+            path,
+            error,
+            ..
+        } = self;
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let status = self.status.map(|status| status.as_u16());
         match status {
             None => tracing::warn!(%method, path, duration_ms, "request"),
-            Some(500..=599) => tracing::error!(%method, path, status, duration_ms, "request"),
+            Some(500..=599) => {
+                tracing::error!(%method, path, status, duration_ms, error, "request")
+            }
             Some(_) => tracing::info!(%method, path, status, duration_ms, "request"),
         }
     }

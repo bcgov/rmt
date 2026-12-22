@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first three milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, and [configuration](#configuration) through validated environment variables. [Structured logging and error handling](#logging) is in progress. Later milestones are listed in the [roadmap](#roadmap).
+The first four milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, and structured [logging](#logging) with consistent [error responses](#error-responses). Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -149,7 +149,8 @@ A line can have more fields, also top-level and in `snake_case`:
 | The service is ready | `INFO` | `listening` | `address` |
 | A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
-| A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms` |
+| A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms`, `error` |
+| Code panics | `ERROR` | `panic` | `error`, `location` |
 
 After either startup error the service exits with code 1 and prints nothing on stderr.
 
@@ -166,6 +167,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - The level is `ERROR` for a 5xx status and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
+- `error` is present only when a handler returned an unexpected error or panicked. It has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
 - `path` leaves out the query string. The query string, headers and bodies are not in the line, because they may hold secrets.
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
@@ -184,6 +186,53 @@ An absent, invalid or repeated correlation ID is replaced by a generated one. A 
 A task started with `tokio::spawn` does not inherit the IDs. Add `.instrument(tracing::Span::current())` to its future to keep them.
 
 Do not use `request_id`, `correlation_id` or any field in the [first table](#logging) as a field name in a log call: the line would have the same key twice.
+
+### Panics
+
+Every panic logs one `ERROR` line, with the panic message in `error` and its source location in `location`. Rust's plain-text panic output is not printed.
+
+```json
+{"correlation_id":"checkout-42","level":"ERROR","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::logging","timestamp":"2026-12-22T12:00:00.000000Z","error":"index out of bounds: the len is 0 but the index is 0","location":"src/main.rs:58:9","message":"panic"}
+```
+
+- A panic in a handler returns a 500 [error response](#error-responses), and the service keeps running. Its request line is also at `ERROR`, with `the handler panicked` in `error`. This is the only case with two `ERROR` lines.
+- A panic outside a request has no `request_id` or `correlation_id`.
+- A panic message is logged as it is, so do not put secrets in one.
+
+## Error responses
+
+Unknown paths, wrong methods, and handlers that return an `Error` or panic all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
+
+```json
+{"request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","status":404,"title":"Not Found"}
+```
+
+| Field | Value |
+|---|---|
+| `title` | The standard phrase for the status |
+| `status` | The HTTP status |
+| `request_id` | The [request ID](#request-and-correlation-ids), the same as in `X-Request-ID` |
+| `detail` | Optional: an explanation written for the client |
+
+There is no `type`, which the RFC defines as `about:blank`. Add one when clients must tell apart two errors with the same status. The correlation ID is only in the `X-Correlation-ID` header. A 405 also has an `Allow` header.
+
+To fail a request, return `Error` from the handler:
+
+| Variant | Status | Use |
+|---|---|---|
+| `Error::NotFound` | 404 | Something the client asked for does not exist. Can have a `detail`. |
+| `Error::MethodNotAllowed` | 405 | The router returns it for wrong methods |
+| `Error::Internal` | 500 | Any unexpected error. `?` converts to it. |
+
+```rust
+async fn greeting() -> Result<String, Error> {
+    Ok(std::fs::read_to_string("greeting.txt")?)
+}
+```
+
+The client learns nothing about the cause of a 500, which is only in the `error` field of the [request line](#request-lines).
+
+A bare `StatusCode` returned by a handler, or an Axum extractor that rejects its input, does not get this format. Return an `Error` instead, and add a variant when a route needs another status.
 
 ## Roadmap
 
@@ -205,7 +254,7 @@ Implement each milestone independently while preserving existing functionality.
   - Configuration validation
   - `.env.example` with local-only values
 
-- [ ] **Structured logging and error handling**
+- [x] **Structured logging and error handling**
   - JSON logs
   - Request and correlation IDs
   - Consistent error handling
