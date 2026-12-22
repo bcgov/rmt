@@ -232,18 +232,20 @@ fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
     panic!("no free port after {START_ATTEMPTS} attempts");
 }
 
-fn assert_only_listening_line(address: SocketAddr, lines: &[Value]) {
-    assert_eq!(lines.len(), 1, "{lines:?}");
+fn assert_listening_and_request_lines(address: SocketAddr, lines: &[Value]) {
+    assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["level"], "INFO");
     assert_eq!(lines[0]["message"], "listening");
     assert_eq!(lines[0]["address"], address.to_string());
+    assert_eq!(lines[1]["level"], "INFO");
+    assert_eq!(lines[1]["message"], "request");
 }
 
 #[test]
-fn a_normal_start_logs_the_listening_address() {
+fn a_normal_start_logs_the_listening_address_and_the_request() {
     let (address, lines) = serve_one_request(&[]);
 
-    assert_only_listening_line(address, &lines);
+    assert_listening_and_request_lines(address, &lines);
 }
 
 #[test]
@@ -272,6 +274,6 @@ fn rust_log_has_no_effect() {
     for value in ["trace", "off"] {
         let (address, lines) = serve_one_request(&[("RUST_LOG", value)]);
 
-        assert_only_listening_line(address, &lines);
+        assert_listening_and_request_lines(address, &lines);
     }
 }
