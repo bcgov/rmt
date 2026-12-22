@@ -1,0 +1,23 @@
+# Checked by `make check`. See https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Only what the current dependencies need. Review a licence before adding it.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+]
+# This crate is unpublished and declares no licence.
+private = { ignore = true }
+
+[bans]
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
