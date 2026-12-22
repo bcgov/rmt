@@ -1,16 +1,69 @@
-use tracing::{Level, level_filters::LevelFilter};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing::{Level, Span, Subscriber, level_filters::LevelFilter};
+use tracing_subscriber::{
+    Registry,
+    fmt::MakeWriter,
+    layer::SubscriberExt,
+    registry::{LookupSpan, SpanRef},
+    util::SubscriberInitExt,
+};
+
+/// The IDs on every line written during a request. See `GLOSSARY.md`.
+#[derive(Clone)]
+pub struct RequestIds {
+    pub request_id: String,
+    pub correlation_id: String,
+}
 
 /// Logs everything up to `level`, from the service and its libraries, as flat JSON on stdout.
 ///
 /// Call once, at startup.
 pub fn init(level: Level) {
-    let mut json = json_subscriber::layer().flatten_event(true);
-    json.inner_layer_mut()
-        .add_static_field("service", env!("CARGO_PKG_NAME").into());
+    subscriber(level, std::io::stdout).init();
+}
+
+/// The same logs as [`init`], written to `writer`.
+pub fn subscriber<W>(level: Level, writer: W) -> impl Subscriber + Send + Sync
+where
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let mut json = json_subscriber::layer()
+        .with_writer(writer)
+        .flatten_event(true)
+        .with_current_span(false)
+        .with_span_list(false);
+    let fields = json.inner_layer_mut();
+    fields.add_static_field("service", env!("CARGO_PKG_NAME").into());
+    fields.add_from_span("request_id", |span| {
+        request_ids(span).map(|ids| ids.request_id)
+    });
+    fields.add_from_span("correlation_id", |span| {
+        request_ids(span).map(|ids| ids.correlation_id)
+    });
 
     tracing_subscriber::registry()
         .with(LevelFilter::from_level(level))
         .with(json)
-        .init();
+}
+
+/// A span that adds `ids` to every line written inside it, at any depth.
+///
+/// The IDs are not span fields, because flattening those also adds the span's name to every
+/// line and lets a nested span replace the IDs.
+pub fn request_span(ids: RequestIds) -> Span {
+    // At any other level, a less verbose `LOG_LEVEL` would disable the span and lose the IDs.
+    let span = tracing::error_span!("request");
+    span.with_subscriber(|(id, dispatch)| {
+        if let Some(span) = dispatch
+            .downcast_ref::<Registry>()
+            .and_then(|registry| registry.span(id))
+        {
+            span.extensions_mut().insert(ids);
+        }
+    });
+    span
+}
+
+fn request_ids<S: for<'a> LookupSpan<'a>>(span: &SpanRef<'_, S>) -> Option<RequestIds> {
+    span.scope()
+        .find_map(|span| span.extensions().get::<RequestIds>().cloned())
 }

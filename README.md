@@ -145,10 +145,37 @@ A line can have more fields, also top-level and in `snake_case`:
 | The service is ready | `INFO` | `listening` | `address` |
 | A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
+| A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms` |
 
-After either error the service exits with code 1 and prints nothing on stderr.
+After either startup error the service exits with code 1 and prints nothing on stderr.
 
 `LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect.
+
+### Request lines
+
+Every request logs exactly one line, including those for unknown paths and wrong methods:
+
+```json
+{"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}
+```
+
+- The level is `ERROR` for a 5xx status and `INFO` for any other.
+- `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
+- If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
+- `path` leaves out the query string. The query string, headers and bodies are not in the line, because they may hold secrets.
+
+### Request and correlation IDs
+
+Every line written during a request, including those from handlers, has the request's two IDs. Every response returns them. They are defined in the [glossary](GLOSSARY.md), and [ADR 0002](docs/adr/0002-request-and-correlation-ids.md) explains how they are handled.
+
+| Field | Response header | From the caller |
+|---|---|---|
+| `request_id` | `X-Request-ID` | Ignored: the service always generates it |
+| `correlation_id` | `X-Correlation-ID` | Kept if it is a single value of 1 to 128 characters from `A-Z a-z 0-9 . _ -` |
+
+An absent, invalid or repeated correlation ID is replaced by a generated one. A bad value does not fail the request and is never logged. Generated IDs are lower-case UUID v7.
+
+A task started with `tokio::spawn` does not inherit the IDs. Add `.instrument(tracing::Span::current())` to its future to keep them.
 
 ## Roadmap
 

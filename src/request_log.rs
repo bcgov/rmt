@@ -1,0 +1,98 @@
+use std::time::Instant;
+
+use axum::{
+    extract::Request,
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::Next,
+    response::Response,
+};
+use tracing::Instrument;
+use uuid::Uuid;
+
+use crate::logging::{self, RequestIds};
+
+const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
+
+/// Logs one line per request, once its response is ready to send. Adds the request's IDs to
+/// every line written during it, and to the response.
+pub async fn log_request(request: Request, next: Next) -> Response {
+    let ids = RequestIds {
+        // An incoming request ID is ignored: see ADR 0002.
+        request_id: generate_id(),
+        correlation_id: accepted_correlation_id(request.headers()).unwrap_or_else(generate_id),
+    };
+    let request_id = header_value(&ids.request_id);
+    let correlation_id = header_value(&ids.correlation_id);
+
+    let mut response = async {
+        let mut line = RequestLine::start(&request);
+        let response = next.run(request).await;
+        line.status = Some(response.status());
+        response
+    }
+    .instrument(logging::request_span(ids))
+    .await;
+
+    let headers = response.headers_mut();
+    headers.insert(X_REQUEST_ID, request_id);
+    headers.insert(X_CORRELATION_ID, correlation_id);
+    response
+}
+
+fn generate_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// The caller's correlation ID, if it sent exactly one and it is safe to log.
+fn accepted_correlation_id(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(X_CORRELATION_ID).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let value = value.to_str().ok()?;
+    let valid = (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    valid.then(|| value.to_owned())
+}
+
+fn header_value(id: &str) -> HeaderValue {
+    HeaderValue::from_str(id).expect("an ID should contain only characters allowed in a header")
+}
+
+/// Logs the request when dropped, because a request whose client disconnects never finishes:
+/// the server drops it.
+struct RequestLine {
+    method: Method,
+    path: String,
+    started: Instant,
+    /// `None` until the response is ready.
+    status: Option<StatusCode>,
+}
+
+impl RequestLine {
+    fn start(request: &Request) -> Self {
+        Self {
+            method: request.method().clone(),
+            // Without the query string, which may hold secrets.
+            path: request.uri().path().to_owned(),
+            started: Instant::now(),
+            status: None,
+        }
+    }
+}
+
+impl Drop for RequestLine {
+    fn drop(&mut self) {
+        let Self { method, path, .. } = self;
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let status = self.status.map(|status| status.as_u16());
+        match status {
+            None => tracing::warn!(%method, path, duration_ms, "request"),
+            Some(500..) => tracing::error!(%method, path, status, duration_ms, "request"),
+            Some(_) => tracing::info!(%method, path, status, duration_ms, "request"),
+        }
+    }
+}
