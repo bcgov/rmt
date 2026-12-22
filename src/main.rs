@@ -76,6 +76,7 @@ mod tests {
         cell::Cell,
         collections::HashSet,
         fmt, io,
+        process::Command,
         sync::{Arc, Mutex, Once},
         time::Duration,
     };
@@ -661,14 +662,33 @@ mod tests {
         }
     }
 
+    /// Runs itself in a child process, because a process cannot read its own stderr.
     #[test]
-    fn a_failing_test_keeps_its_own_output() {
-        let logs = Logs::capture(Level::TRACE);
-        // Installs panic reporting for the whole process, then stops it for this thread.
-        drop(PanicReporting::start());
+    fn only_panics_that_are_not_reported_print_plain_text() {
+        const CHILD: &str = "PANIC_OUTPUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let logs = Logs::capture(Level::TRACE);
+            let reporting = PanicReporting::start();
+            std::panic::catch_unwind(|| panic!("a reported panic")).unwrap_err();
+            assert_eq!(logs.take_one()["error"], "a reported panic");
+            drop(reporting);
 
-        std::panic::catch_unwind(|| panic!("a failed assertion")).unwrap_err();
+            // What a failing assertion in another test does.
+            std::panic::catch_unwind(|| panic!("a failed assertion")).unwrap_err();
+            assert!(logs.take().is_empty());
+            return;
+        }
 
-        assert!(logs.take().is_empty());
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("a failed assertion"), "{stderr}");
+        assert!(!stderr.contains("a reported panic"), "{stderr}");
     }
 }
