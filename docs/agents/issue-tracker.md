@@ -4,7 +4,7 @@ Issues and specs for this repo live as Gitea issues in `alves/rmt`, at <https://
 
 ## Conventions
 
-Every command below also needs `--login agentfc --repo alves/rmt`.
+Every command below also needs `--repo alves/rmt` and a login. `agentfc` is the agent's login: pass `--login agentfc` where `tea login list` shows it, because it may not be the default there. On other machines, use the login configured for this Gitea server.
 
 - **Create an issue**: `tea issues create --title "..." --description "..." --labels "..."`. For a multi-line description, write it to a file and pass `--description "$(cat <file>)"`.
 - **Read an issue**: `tea issues <n> --comments`. Add `--output json` for machine-readable output.
