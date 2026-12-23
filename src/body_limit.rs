@@ -8,13 +8,14 @@ use std::{
 };
 
 use axum::{
-    body::{Body, HttpBody, to_bytes},
+    body::{Body, HttpBody},
     extract::{DefaultBodyLimit, Request},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use futures_util::{FutureExt, StreamExt, stream};
+use http_body_util::{BodyExt, BodyStream, LengthLimitError, Limited, StreamBody};
 
 use crate::error::Error;
 
@@ -45,7 +46,7 @@ pub async fn limit_body(limit: usize, request: Request, next: Next) -> Response 
 
     let mut response = next.run(request).await;
     if passed_limit.load(Ordering::Relaxed)
-        && (is_returned_limit_error(&response) || is_extractor_rejection(&mut response).await)
+        && (is_returned_limit_error(&response) || is_extractor_rejection(&mut response))
     {
         Error::BodyTooLarge.replace(&mut response);
     }
@@ -68,25 +69,26 @@ fn is_returned_limit_error(response: &Response) -> bool {
         .any(|error| error.is::<LengthLimitError>())
 }
 
-/// Has to take the body to read it, then puts it back. If reading it fails, the response becomes
-/// an unexpected error, because the rest of its body is lost.
-async fn is_extractor_rejection(response: &mut Response) -> bool {
-    let length = EXTRACTOR_REJECTION.len();
+/// Leaves the content of the response as it was, and never waits for it: the text of an extractor
+/// is ready at once, but a handler can stream a response of the same length.
+fn is_extractor_rejection(response: &mut Response) -> bool {
     if response.status() != StatusCode::PAYLOAD_TOO_LARGE
-        || response.body().size_hint().exact() != Some(length as u64)
+        || response.body().size_hint().exact() != Some(EXTRACTOR_REJECTION.len() as u64)
     {
         return false;
     }
-    let body = std::mem::take(response.body_mut());
-    match to_bytes(body, length).await {
-        Ok(text) => {
-            let matches = text == EXTRACTOR_REJECTION;
-            *response.body_mut() = Body::from(text);
-            matches
-        }
-        Err(error) => {
-            *response = Error::from(error).into_response();
-            false
-        }
-    }
+    let Some(first) = response.body_mut().frame().now_or_never() else {
+        return false;
+    };
+    let matches = matches!(&first, Some(Ok(frame))
+        if frame.data_ref().is_some_and(|data| data == EXTRACTOR_REJECTION));
+    // Reading took the first part of the body, so put it back.
+    let rest = BodyStream::new(std::mem::take(response.body_mut()));
+    *response.body_mut() = Body::new(StreamBody::new(stream::iter(first).chain(rest)));
+    // The new body does not know its length, so Axum would no longer declare it.
+    response
+        .headers_mut()
+        .entry(header::CONTENT_LENGTH)
+        .or_insert(HeaderValue::from(EXTRACTOR_REJECTION.len()));
+    matches
 }

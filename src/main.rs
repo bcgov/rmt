@@ -112,19 +112,22 @@ mod tests {
         collections::HashSet,
         convert::Infallible,
         fmt, io,
+        pin::Pin,
         process::Command,
         sync::{Arc, Mutex, Once},
+        task::{Context, Poll},
         time::{Duration, Instant},
     };
 
     use axum::{
         Router,
-        body::{Body, to_bytes},
+        body::{Body, Bytes, HttpBody, to_bytes},
         extract::{Path, rejection::StringRejection},
         http::{HeaderValue, Request, Response, StatusCode, header},
         routing::{get, head, post},
     };
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
+    use hyper::body::{Frame, SizeHint};
     use serde_json::Value;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1019,6 +1022,58 @@ mod tests {
             );
             let body = to_bytes(response.into_body(), 1024).await.unwrap();
             assert_eq!(body, text, "{path}");
+        }
+    }
+
+    /// A streamed body that declares its length, as one from another service does.
+    struct Declared {
+        body: Body,
+        length: usize,
+    }
+
+    impl HttpBody for Declared {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+            Pin::new(&mut self.body).poll_frame(context)
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.length as u64)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_chosen_after_the_limit_error_can_be_streamed_slowly() {
+        let _logs = Logs::capture(Level::INFO);
+        // As long as the text of Axum's extractors, which makes the service look at the content.
+        let length = EXTRACTOR_REJECTION.len();
+
+        for sent_at_once in [0, 10] {
+            let route = post(move |body: Body| async move {
+                to_bytes(body, usize::MAX).await.unwrap_err();
+                let first = stream::iter((sent_at_once > 0).then(|| "x".repeat(sent_at_once)));
+                let rest = stream::once(async move {
+                    tokio::time::sleep(SHORT * 3).await;
+                    "x".repeat(length - sent_at_once)
+                });
+                let body = Body::from_stream(first.chain(rest).map(Ok::<_, Infallible>));
+                let body = Body::new(Declared { body, length });
+                (StatusCode::PAYLOAD_TOO_LARGE, body)
+            });
+            let router = with_middleware(SHORT, LIMIT, Router::new().route("/", route));
+            let request = Request::post("/").body(undeclared(LIMIT + 1)).unwrap();
+
+            let response = send(router, request).await;
+
+            assert_eq!(response.status(), 413, "{sent_at_once}");
+            assert_eq!(header(&response, "content-length"), length.to_string());
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, "x".repeat(length), "{sent_at_once}");
         }
     }
 
