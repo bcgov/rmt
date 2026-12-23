@@ -124,7 +124,7 @@ mod tests {
     };
 
     use axum::{
-        Router,
+        Extension, Router,
         body::{Body, Bytes, HttpBody, to_bytes},
         extract::{Path, rejection::StringRejection},
         http::{HeaderValue, Request, Response, StatusCode, header},
@@ -142,8 +142,8 @@ mod tests {
     use uuid::{Uuid, Variant, Version};
 
     use super::{
-        body_limit::EXTRACTOR_REJECTION, error::Error, log_lines::log_lines, logging, routes,
-        server, with_middleware,
+        body_limit::EXTRACTOR_REJECTION, error::Error, log_lines::log_lines, logging,
+        request_log::Quiet, routes, server, with_middleware,
     };
 
     /// A timeout that a test waits for.
@@ -255,6 +255,12 @@ mod tests {
                 .route(
                     "/status/{code}",
                     get(|Path(code): Path<u16>| async move { StatusCode::from_u16(code).unwrap() }),
+                )
+                .route(
+                    "/quiet/{code}",
+                    get(|Path(code): Path<u16>| async move {
+                        (StatusCode::from_u16(code).unwrap(), Extension(Quiet))
+                    }),
                 )
                 .route(
                     "/text-error",
@@ -541,6 +547,20 @@ mod tests {
 
                 assert_eq!(logs.take(), Vec::<Value>::new());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quiet_response_with_an_error_status_keeps_its_level() {
+        let logs = Logs::capture(Level::DEBUG);
+
+        for (status, level) in [(200, "DEBUG"), (404, "INFO"), (503, "ERROR")] {
+            let request = request("GET", &format!("/quiet/{status}"));
+            send(router_with_test_routes(), request).await;
+
+            let line = logs.take_one();
+            assert_eq!(line["status"], status);
+            assert_eq!(line["level"], level, "{line}");
         }
     }
 
