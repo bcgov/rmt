@@ -214,14 +214,14 @@ mod tests {
                     }),
                 )
                 .route(
-                    "/busy",
-                    get(|| async {
+                    "/busy/{length}",
+                    get(|Path(length): Path<String>| async {
                         (
                             StatusCode::SERVICE_UNAVAILABLE,
                             [
-                                (header::ALLOW, "GET"),
-                                (header::RETRY_AFTER, "30"),
-                                (header::CONTENT_LENGTH, "0"),
+                                (header::ALLOW, "GET".to_owned()),
+                                (header::RETRY_AFTER, "30".to_owned()),
+                                (header::CONTENT_LENGTH, length),
                             ],
                         )
                     }),
@@ -663,12 +663,16 @@ mod tests {
     async fn a_bare_error_status_keeps_the_headers_of_the_handler() {
         let _logs = Logs::capture(Level::INFO);
 
-        let response = send(router_with_test_routes(), request("GET", "/busy")).await;
+        // Any number of zeros is a valid length of zero.
+        for length in ["0", "00"] {
+            let request = request("GET", &format!("/busy/{length}"));
+            let response = send(router_with_test_routes(), request).await;
 
-        assert_eq!(header(&response, "allow"), "GET");
-        assert_eq!(header(&response, "retry-after"), "30");
-        // Also checks that the length is no longer the handler's 0.
-        error_body(response, 503, "Service Unavailable").await;
+            assert_eq!(header(&response, "allow"), "GET");
+            assert_eq!(header(&response, "retry-after"), "30");
+            // Also checks that the length is no longer the handler's.
+            error_body(response, 503, "Service Unavailable").await;
+        }
     }
 
     #[tokio::test]

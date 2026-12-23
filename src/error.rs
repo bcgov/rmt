@@ -106,5 +106,10 @@ pub fn write_body(response: &mut Response, request_id: &str) -> Option<Arc<Error
 fn has_empty_body(response: &Response) -> bool {
     // A HEAD response can have its body already removed, but its length still describes it.
     let length = response.headers().get(header::CONTENT_LENGTH);
-    response.body().size_hint().exact() == Some(0) && length.is_none_or(|length| length == "0")
+    response.body().size_hint().exact() == Some(0) && length.is_none_or(is_zero)
+}
+
+/// A length is one or more digits, so `00` is also zero.
+fn is_zero(length: &HeaderValue) -> bool {
+    !length.is_empty() && length.as_bytes().iter().all(|&digit| digit == b'0')
 }
