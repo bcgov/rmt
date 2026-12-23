@@ -5,7 +5,7 @@ The service accepts connections in its own loop, built on `hyper` and `hyper-uti
 ## Considered Options
 
 - **`axum::serve`, relying on a reverse proxy**: less code, but unsafe whenever the service is reached directly.
-- **The `auto` server in `hyper-util`**: also serves HTTP/2, which the service does not offer, and adds the `h2` crate.
+- **The `auto` server in `hyper-util`**: what `axum::serve` uses, and it can set the header timeout too. It exists to choose between HTTP/1 and HTTP/2, and the service offers only HTTP/1.
 
 ## Consequences
 

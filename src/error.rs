@@ -35,7 +35,7 @@ impl Error {
 
     /// What to log about an error that is the service's fault: for an unexpected error, the full
     /// chain of causes, outermost first.
-    pub fn causes(&self) -> Option<String> {
+    pub fn logged_error(&self) -> Option<String> {
         let error = match self {
             Self::NotFound { .. } | Self::MethodNotAllowed => return None,
             Self::Timeout => return Some("the request timed out".to_owned()),

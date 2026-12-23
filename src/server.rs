@@ -26,7 +26,7 @@ async fn serve_connection(stream: TcpStream, router: Router, header_timeout: Dur
         // Also closes a connection that stays idle for this long between requests.
         .header_read_timeout(header_timeout)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
-        // Lets a route take over its connection, as WebSockets do.
+        // As `axum::serve` does. Lets a route take over its connection, for example for WebSockets.
         .with_upgrades()
         .await;
     if let Err(error) = result {
