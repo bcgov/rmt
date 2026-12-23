@@ -6,7 +6,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Output, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +22,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter than `START_TIMEOUT`, so that a silent process on the port does not hide
 /// that the service has exited.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Shorter than the default shutdown timeout, so that a test fails if the service waits for it.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The service with only the given variables set.
 fn service(variables: &[(&str, &str)]) -> Command {
@@ -111,6 +116,8 @@ fn a_port_that_cannot_be_opened_is_logged() {
 struct Running {
     child: Child,
     stdout: Receiver<String>,
+    /// Hold it to stop reading `stdout`.
+    reading: Arc<Mutex<()>>,
     /// Lines already received from `stdout`.
     read: Vec<String>,
 }
@@ -126,8 +133,12 @@ impl Running {
         // Read on a thread, because reading a pipe has no timeout.
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (sender, receiver) = mpsc::channel();
+        let reading = Arc::new(Mutex::new(()));
+        let may_read = Arc::clone(&reading);
         thread::spawn(move || {
             for line in stdout.lines() {
+                // Poisoned if a test failed while it held the lock.
+                drop(may_read.lock());
                 if sender.send(line.unwrap()).is_err() {
                     break;
                 }
@@ -136,6 +147,7 @@ impl Running {
         Self {
             child,
             stdout: receiver,
+            reading,
             read: Vec::new(),
         }
     }
@@ -159,6 +171,40 @@ impl Running {
                 Err(RecvTimeoutError::Timeout) => panic!("no listening line: {:?}", self.read),
             }
         }
+    }
+
+    fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .args(["-s", name, &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// Waits for the line, which must be the next one.
+    fn wait_for_line(&mut self, message: &str) {
+        let line = self.stdout.recv_timeout(EXIT_TIMEOUT).unwrap();
+        assert!(
+            line.contains(&format!(r#""message":"{message}""#)),
+            "{line}"
+        );
+        self.read.push(line);
+    }
+
+    /// Waits until the service exits by itself. Returns its exit code, which is `None` if a
+    /// signal ended it, and its log lines.
+    fn wait_for_exit(mut self) -> (Option<i32>, Vec<Value>) {
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "still running: {:?}", self.read);
+            thread::sleep(Duration::from_millis(5));
+        };
+        let (lines, stderr) = self.stop_and_read();
+        assert_eq!(stderr, "");
+        (status.code(), lines)
     }
 
     fn stop(&mut self) {
@@ -214,6 +260,12 @@ fn first_response(running: &mut Running, address: SocketAddr, request: &str) -> 
     }
 }
 
+fn free_address() -> SocketAddr {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+}
+
 /// Starts the service on a free port, sends it one request and stops it.
 /// Returns its address, the response and its log lines.
 ///
@@ -223,9 +275,7 @@ fn serve_request(variables: &[(&str, &str)], request: &str) -> (SocketAddr, Stri
         .iter()
         .any(|(name, value)| *name == "LOG_LEVEL" && ["error", "warn"].contains(value));
     for _ in 0..START_ATTEMPTS {
-        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .unwrap();
+        let address = free_address();
         let mut running = Running::start(variables, address.port());
 
         let response = if logs_listening {
@@ -341,5 +391,155 @@ fn rust_log_has_no_effect() {
         let (address, lines) = serve_one_request(&[("RUST_LOG", value)]);
 
         assert_listening_and_request_lines(address, &lines);
+    }
+}
+
+/// Starts the service on a free port and waits until it listens.
+///
+/// Another process can take the port before the service opens it. Only then, retries.
+fn start(variables: &[(&str, &str)]) -> (SocketAddr, Running) {
+    for _ in 0..START_ATTEMPTS {
+        let address = free_address();
+        let mut running = Running::start(variables, address.port());
+        if running.wait_until_listening() {
+            return (address, running);
+        }
+        let (lines, stderr) = running.stop_and_read();
+        assert!(
+            lines.iter().any(is_port_taken),
+            "did not start: {lines:?} {stderr}"
+        );
+    }
+    panic!("no free port after {START_ATTEMPTS} attempts");
+}
+
+fn messages(lines: &[Value]) -> Vec<&str> {
+    lines
+        .iter()
+        .map(|line| line["message"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_signal_sent_as_soon_as_the_service_listens_stops_it() {
+    for (name, signal) in [("TERM", "SIGTERM"), ("INT", "SIGINT")] {
+        let (_, running) = start(&[]);
+
+        running.signal(name);
+
+        let (code, lines) = running.wait_for_exit();
+        assert_eq!(code, Some(0), "{lines:?}");
+        assert_eq!(messages(&lines), ["listening", "shutting down", "stopped"]);
+        assert_eq!(lines[1]["level"], "INFO");
+        assert_eq!(lines[1]["signal"], signal);
+        assert_eq!(lines[2]["level"], "INFO");
+    }
+}
+
+/// Opens a connection that stays busy, because the headers of its first request are not complete.
+fn send_unfinished_request(address: SocketAddr) -> TcpStream {
+    let mut unfinished = TcpStream::connect(address).unwrap();
+    unfinished.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+    // The service accepts connections in order, so this response shows that it has the first one.
+    // Another worker may still be about to read from it.
+    send(address, GET_ROOT).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    unfinished
+}
+
+#[test]
+fn the_shutdown_timeout_is_read_from_its_variable_and_cuts_off_connections() {
+    let (address, running) = start(&[("HTTP_SHUTDOWN_TIMEOUT_MS", "200")]);
+    let _unfinished = send_unfinished_request(address);
+
+    let started = Instant::now();
+    running.signal("TERM");
+
+    let (code, lines) = running.wait_for_exit();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert_eq!(code, Some(1), "{lines:?}");
+    assert_eq!(
+        messages(&lines),
+        [
+            "listening",
+            "request",
+            "shutting down",
+            "shutdown timed out"
+        ]
+    );
+    assert_eq!(lines[3]["level"], "WARN");
+    assert_eq!(lines[3]["connections"], 1);
+}
+
+#[test]
+fn a_second_signal_of_either_kind_stops_the_service_immediately() {
+    for (name, signal) in [("TERM", "SIGTERM"), ("INT", "SIGINT")] {
+        let (address, mut running) = start(&[]);
+        let _unfinished = send_unfinished_request(address);
+        running.wait_for_line("request");
+
+        running.signal("TERM");
+        running.wait_for_line("shutting down");
+        running.signal(name);
+
+        let (code, lines) = running.wait_for_exit();
+        assert_eq!(code, Some(1), "{lines:?}");
+        assert_eq!(
+            messages(&lines),
+            [
+                "listening",
+                "request",
+                "shutting down",
+                "shutdown interrupted"
+            ]
+        );
+        assert_eq!(lines[3]["level"], "WARN");
+        assert_eq!(lines[3]["signal"], signal);
+        assert_eq!(lines[3]["connections"], 1);
+    }
+}
+
+/// Sends requests until the service cannot log one, because the pipe is full.
+fn fill_stdout(address: SocketAddr) {
+    let path = "x".repeat(8 * 1024);
+    let request = format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    for _ in 0..1000 {
+        let mut connection = TcpStream::connect(address).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        connection.write_all(request.as_bytes()).unwrap();
+        if connection.read(&mut [0]).is_err() {
+            return;
+        }
+    }
+    panic!("stdout is not full");
+}
+
+#[test]
+fn a_stalled_stdout_does_not_delay_the_exit() {
+    for (timeout, second_signal) in [("300", false), ("60000", true)] {
+        let (address, mut running) = start(&[("HTTP_SHUTDOWN_TIMEOUT_MS", timeout)]);
+        let reading = Arc::clone(&running.reading);
+        let stalled = reading.lock().unwrap();
+        fill_stdout(address);
+
+        running.signal("TERM");
+        thread::sleep(Duration::from_millis(100));
+        assert!(TcpStream::connect(address).is_err());
+        if second_signal {
+            running.signal("INT");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = running.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "still running");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(1));
+        drop(stalled);
     }
 }

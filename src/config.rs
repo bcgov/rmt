@@ -11,6 +11,7 @@ const HTTP_HOST: &str = "HTTP_HOST";
 const HTTP_PORT: &str = "HTTP_PORT";
 const HTTP_REQUEST_TIMEOUT_MS: &str = "HTTP_REQUEST_TIMEOUT_MS";
 const HTTP_REQUEST_BODY_LIMIT_BYTES: &str = "HTTP_REQUEST_BODY_LIMIT_BYTES";
+const HTTP_SHUTDOWN_TIMEOUT_MS: &str = "HTTP_SHUTDOWN_TIMEOUT_MS";
 const LOG_LEVEL: &str = "LOG_LEVEL";
 
 /// Settings read once at startup.
@@ -21,6 +22,8 @@ pub struct Config {
     pub request_timeout: Duration,
     /// In bytes. See "Request body limit" in `GLOSSARY.md`.
     pub request_body_limit: usize,
+    /// See "Shutdown timeout" in `GLOSSARY.md`.
+    pub shutdown_timeout: Duration,
     pub log_level: Level,
 }
 
@@ -30,6 +33,7 @@ impl Default for Config {
             http_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
             request_timeout: Duration::from_secs(10),
             request_body_limit: 1024 * 1024,
+            shutdown_timeout: Duration::from_secs(20),
             log_level: Level::INFO,
         }
     }
@@ -59,7 +63,7 @@ impl Config {
             lookup(HTTP_REQUEST_TIMEOUT_MS),
             default.request_timeout,
             "must be a whole number from 1 to 3600000",
-            parse_request_timeout,
+            parse_timeout,
         );
         let request_body_limit = read(
             HTTP_REQUEST_BODY_LIMIT_BYTES,
@@ -67,6 +71,13 @@ impl Config {
             default.request_body_limit,
             "must be a whole number from 1 to 1073741824",
             parse_request_body_limit,
+        );
+        let shutdown_timeout = read(
+            HTTP_SHUTDOWN_TIMEOUT_MS,
+            lookup(HTTP_SHUTDOWN_TIMEOUT_MS),
+            default.shutdown_timeout,
+            "must be a whole number from 1 to 3600000",
+            parse_timeout,
         );
         let log_level = read(
             LOG_LEVEL,
@@ -76,25 +87,41 @@ impl Config {
             parse_level,
         );
 
-        match (host, port, request_timeout, request_body_limit, log_level) {
-            (Ok(host), Ok(port), Ok(request_timeout), Ok(request_body_limit), Ok(log_level)) => {
-                Ok(Self {
-                    http_address: SocketAddr::new(host, port),
-                    request_timeout,
-                    request_body_limit,
-                    log_level,
-                })
+        match (
+            host,
+            port,
+            request_timeout,
+            request_body_limit,
+            shutdown_timeout,
+            log_level,
+        ) {
+            (
+                Ok(host),
+                Ok(port),
+                Ok(request_timeout),
+                Ok(request_body_limit),
+                Ok(shutdown_timeout),
+                Ok(log_level),
+            ) => Ok(Self {
+                http_address: SocketAddr::new(host, port),
+                request_timeout,
+                request_body_limit,
+                shutdown_timeout,
+                log_level,
+            }),
+            (host, port, request_timeout, request_body_limit, shutdown_timeout, log_level) => {
+                Err([
+                    host.err(),
+                    port.err(),
+                    request_timeout.err(),
+                    request_body_limit.err(),
+                    shutdown_timeout.err(),
+                    log_level.err(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect())
             }
-            (host, port, request_timeout, request_body_limit, log_level) => Err([
-                host.err(),
-                port.err(),
-                request_timeout.err(),
-                request_body_limit.err(),
-                log_level.err(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect()),
         }
     }
 }
@@ -124,7 +151,7 @@ fn parse_port(value: &str) -> Option<u16> {
     parse_whole_number(value, 1..=65_535)?.try_into().ok()
 }
 
-fn parse_request_timeout(value: &str) -> Option<Duration> {
+fn parse_timeout(value: &str) -> Option<Duration> {
     parse_whole_number(value, 1..=3_600_000).map(Duration::from_millis)
 }
 
@@ -174,6 +201,8 @@ mod tests {
     const TIMEOUT_ERROR: &str = "HTTP_REQUEST_TIMEOUT_MS: must be a whole number from 1 to 3600000";
     const BODY_LIMIT_ERROR: &str =
         "HTTP_REQUEST_BODY_LIMIT_BYTES: must be a whole number from 1 to 1073741824";
+    const SHUTDOWN_TIMEOUT_ERROR: &str =
+        "HTTP_SHUTDOWN_TIMEOUT_MS: must be a whole number from 1 to 3600000";
     const LEVEL_ERROR: &str = "LOG_LEVEL: must be error, warn, info, debug or trace";
 
     fn load(variables: &[(&str, &str)]) -> Result<Config, Vec<String>> {
@@ -311,6 +340,41 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_timeout_defaults_to_twenty_seconds_and_accepts_its_limits() {
+        let timeout = |variables: &[(&str, &str)]| load(variables).unwrap().shutdown_timeout;
+
+        assert_eq!(timeout(&[]), Duration::from_secs(20));
+        for (value, expected) in [
+            ("1", Duration::from_millis(1)),
+            ("3600000", Duration::from_secs(60 * 60)),
+        ] {
+            assert_eq!(timeout(&[("HTTP_SHUTDOWN_TIMEOUT_MS", value)]), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_shutdown_timeouts_are_rejected() {
+        for value in [
+            "",
+            "0",
+            "3600001",
+            "99999999999999999999",
+            "-1",
+            "+80",
+            "80.0",
+            "20s",
+            " 80",
+            "80 ",
+        ] {
+            assert_eq!(
+                load(&[("HTTP_SHUTDOWN_TIMEOUT_MS", value)]),
+                Err(vec![SHUTDOWN_TIMEOUT_ERROR.to_owned()]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn log_level_defaults_to_info_and_accepts_every_level() {
         assert_eq!(load(&[]).unwrap().log_level, Level::INFO);
         for (value, level) in [
@@ -349,6 +413,7 @@ mod tests {
                 PORT_ERROR,
                 TIMEOUT_ERROR,
                 BODY_LIMIT_ERROR,
+                SHUTDOWN_TIMEOUT_ERROR,
                 LEVEL_ERROR
             ]
         );
@@ -362,6 +427,7 @@ mod tests {
                 ("HTTP_PORT", "http"),
                 ("HTTP_REQUEST_TIMEOUT_MS", "10s"),
                 ("HTTP_REQUEST_BODY_LIMIT_BYTES", "1MB"),
+                ("HTTP_SHUTDOWN_TIMEOUT_MS", "20s"),
                 ("LOG_LEVEL", "INFO"),
             ]),
             Err([
@@ -369,6 +435,7 @@ mod tests {
                 PORT_ERROR,
                 TIMEOUT_ERROR,
                 BODY_LIMIT_ERROR,
+                SHUTDOWN_TIMEOUT_ERROR,
                 LEVEL_ERROR
             ]
             .map(str::to_owned)
