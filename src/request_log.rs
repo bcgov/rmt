@@ -38,7 +38,8 @@ pub async fn log_request(request: Request, next: Next) -> Response {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Error::from("the handler panicked").into_response());
-        line.error = error::write_body(&mut response, &request_id).and_then(|error| error.causes());
+        line.error =
+            error::write_body(&mut response, &request_id).and_then(|error| error.logged_error());
         line.status = Some(response.status());
         response
     }
@@ -81,7 +82,7 @@ struct RequestLine {
     started: Instant,
     /// `None` until the response is ready.
     status: Option<StatusCode>,
-    /// The causes of an unexpected error.
+    /// What went wrong, if it is the fault of the service.
     error: Option<String>,
 }
 

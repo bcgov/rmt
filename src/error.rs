@@ -17,6 +17,8 @@ pub enum Error {
         detail: Option<String>,
     },
     MethodNotAllowed,
+    /// The request took longer than the request timeout.
+    Timeout,
     /// Any unexpected error. The client never sees the cause, which goes to the request line.
     Internal(BoxError),
 }
@@ -26,14 +28,18 @@ impl Error {
         match self {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::Timeout => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
-    /// The full chain of causes of an unexpected error, outermost first.
-    pub fn causes(&self) -> Option<String> {
-        let Self::Internal(error) = self else {
-            return None;
+    /// What to log about an error that is the service's fault: for an unexpected error, the full
+    /// chain of causes, outermost first.
+    pub fn logged_error(&self) -> Option<String> {
+        let error = match self {
+            Self::NotFound { .. } | Self::MethodNotAllowed => return None,
+            Self::Timeout => return Some("the request timed out".to_owned()),
+            Self::Internal(error) => error,
         };
         let mut causes = error.to_string();
         let mut source = error.source();

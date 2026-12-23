@@ -2,17 +2,28 @@ mod config;
 mod error;
 mod logging;
 mod request_log;
+mod server;
 
 #[cfg(test)]
 #[path = "../tests/common/log_lines.rs"]
 mod log_lines;
 
-use std::{net::SocketAddr, process::ExitCode};
+use std::{process::ExitCode, time::Duration};
 
-use axum::{Router, middleware, routing::get};
+use axum::{
+    Router,
+    extract::Request,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
 
 use config::Config;
 use error::Error;
+
+/// How long a client can take to send a request's headers. Also closes idle connections, so a
+/// proxy's idle timeout should be shorter.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Not `#[tokio::main]`, which builds the runtime first: a panic there would not be logged.
 fn main() -> ExitCode {
@@ -37,10 +48,11 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("the async runtime should start")
-        .block_on(serve(config.http_address))
+        .block_on(serve(config))
 }
 
-async fn serve(address: SocketAddr) -> ExitCode {
+async fn serve(config: Config) -> ExitCode {
+    let address = config.http_address;
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -51,14 +63,11 @@ async fn serve(address: SocketAddr) -> ExitCode {
 
     tracing::info!(%address, "listening");
 
-    axum::serve(listener, router())
-        .await
-        .expect("axum::serve should never return an error");
-    ExitCode::SUCCESS
+    server::run(listener, router(config.request_timeout), HEADER_TIMEOUT).await
 }
 
-fn router() -> Router {
-    with_middleware(routes())
+fn router(request_timeout: Duration) -> Router {
+    with_middleware(request_timeout, routes())
 }
 
 fn routes() -> Router {
@@ -66,11 +75,21 @@ fn routes() -> Router {
 }
 
 /// Adds what every route shares, including unknown paths and wrong methods.
-fn with_middleware(routes: Router) -> Router {
+fn with_middleware(request_timeout: Duration, routes: Router) -> Router {
     routes
         .fallback(|| async { Error::NotFound { detail: None } })
         .method_not_allowed_fallback(|| async { Error::MethodNotAllowed })
+        .layer(middleware::from_fn(move |request, next| {
+            limit_duration(request_timeout, request, next)
+        }))
         .layer(middleware::from_fn(request_log::log_request))
+}
+
+/// Cancels a request whose response is not ready in time. The response body can take longer.
+async fn limit_duration(limit: Duration, request: Request, next: Next) -> Response {
+    tokio::time::timeout(limit, next.run(request))
+        .await
+        .unwrap_or_else(|_| Error::Timeout.into_response())
 }
 
 async fn greet() -> &'static str {
@@ -86,7 +105,7 @@ mod tests {
         fmt, io,
         process::Command,
         sync::{Arc, Mutex, Once},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use axum::{
@@ -94,15 +113,24 @@ mod tests {
         body::{Body, to_bytes},
         extract::Path,
         http::{HeaderValue, Request, Response, StatusCode, header},
-        routing::{get, head},
+        routing::{get, head, post},
     };
     use futures_util::stream;
     use serde_json::Value;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
     use tower::ServiceExt;
     use tracing::{Level, subscriber::DefaultGuard};
     use uuid::{Uuid, Variant, Version};
 
-    use super::{error::Error, log_lines::log_lines, logging, router, routes, with_middleware};
+    use super::{error::Error, log_lines::log_lines, logging, routes, server, with_middleware};
+
+    /// A timeout that a test waits for.
+    const SHORT: Duration = Duration::from_millis(50);
+    /// A timeout that no test reaches.
+    const LONG: Duration = Duration::from_secs(60);
 
     /// Collects this thread's log lines. Each test runs on its own thread.
     ///
@@ -118,7 +146,7 @@ mod tests {
 
     impl io::Write for Buffer {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            io::Write::write(&mut *self.0.lock().unwrap(), bytes)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -195,8 +223,9 @@ mod tests {
     }
 
     /// The real routes, and others that the service does not ship, behind the real middleware.
-    fn router_with_test_routes() -> Router {
+    fn router_with_test_routes_and_timeout(request_timeout: Duration) -> Router {
         with_middleware(
+            request_timeout,
             routes()
                 .route(
                     "/status/{code}",
@@ -276,6 +305,24 @@ mod tests {
                         tracing::info!("waiting");
                         std::future::pending::<()>().await
                     }),
+                )
+                .route(
+                    "/wait",
+                    get(|| async {
+                        tokio::time::sleep(SHORT * 3).await;
+                        "waited"
+                    }),
+                )
+                .route("/read-body", post(|body: String| async { body }))
+                .route(
+                    "/slow-download",
+                    get(|| async {
+                        let chunks = stream::once(async {
+                            tokio::time::sleep(SHORT * 3).await;
+                            Ok::<_, Infallible>("downloaded")
+                        });
+                        Body::from_stream(chunks)
+                    }),
                 ),
         )
     }
@@ -300,6 +347,15 @@ mod tests {
         let refused = Caused("secret-host refused", None);
         let unread = Caused("cannot read row", Some(Box::new(refused)));
         Err(Caused("cannot load order", Some(Box::new(unread))))?
+    }
+
+    /// The shipped routes, with a timeout that no test reaches.
+    fn router() -> Router {
+        super::router(LONG)
+    }
+
+    fn router_with_test_routes() -> Router {
+        router_with_test_routes_and_timeout(LONG)
     }
 
     async fn send(router: Router, request: Request<Body>) -> Response<Body> {
@@ -381,6 +437,20 @@ mod tests {
         let line = logs.take_one();
         let duration = line["duration_ms"].as_u64().unwrap();
         assert!((20..10_000).contains(&duration), "{line}");
+    }
+
+    #[tokio::test]
+    async fn the_log_level_applies_to_libraries() {
+        // Axum logs input that it rejects at `TRACE`.
+        for (level, logged) in [(Level::TRACE, true), (Level::DEBUG, false)] {
+            let logs = Logs::capture(level);
+
+            send(router_with_test_routes(), request("GET", "/status/text")).await;
+
+            let lines = logs.take();
+            let from_axum = |line: &Value| line["target"].as_str().unwrap().starts_with("axum");
+            assert_eq!(lines.iter().any(from_axum), logged, "{lines:?}");
+        }
     }
 
     #[tokio::test]
@@ -710,6 +780,126 @@ mod tests {
             let body = error_body(response, 500, "Internal Server Error").await;
             assert_eq!(field_names(&body), ["request_id", "status", "title"]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_takes_too_long_returns_an_error_and_is_logged_once() {
+        let logs = Logs::capture(Level::ERROR);
+        let unfinished_body = Body::from_stream(stream::pending::<Result<&str, Infallible>>());
+
+        for request in [
+            request("GET", "/never"),
+            Request::post("/read-body").body(unfinished_body).unwrap(),
+        ] {
+            let path = request.uri().path().to_owned();
+            let sending = send(router_with_test_routes_and_timeout(SHORT), request);
+            // Fails instead of hanging if the request timeout does not work.
+            let response = tokio::time::timeout(Duration::from_secs(5), sending)
+                .await
+                .expect("the request should time out");
+
+            let line = logs.take_one();
+            assert_eq!(line["level"], "ERROR");
+            assert_eq!(line["message"], "request");
+            assert_eq!(line["path"], path);
+            assert_eq!(line["status"], 503);
+            assert_eq!(line["error"], "the request timed out");
+            assert!(line["duration_ms"].as_u64().unwrap() >= 50, "{line}");
+            assert_eq!(line["request_id"], header(&response, "x-request-id"));
+            let body = error_body(response, 503, "Service Unavailable").await;
+            assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_body_can_take_longer_than_the_request_timeout() {
+        let _logs = Logs::capture(Level::INFO);
+        let router = router_with_test_routes_and_timeout(SHORT);
+
+        let response = send(router, request("GET", "/slow-download")).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"downloaded");
+    }
+
+    /// Serves the test routes on a real port and returns a connection to it.
+    ///
+    /// The server runs on the test's thread, so its log lines are captured.
+    async fn connect(header_timeout: Duration) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(server::run(
+            listener,
+            router_with_test_routes(),
+            header_timeout,
+        ));
+        TcpStream::connect(address).await.unwrap()
+    }
+
+    /// Reads until the server closes the connection.
+    async fn read_until_closed(connection: &mut TcpStream) -> String {
+        let mut received = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.read_to_string(&mut received),
+        )
+        .await
+        .expect("the server should close the connection")
+        .unwrap();
+        received
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_does_not_send_headers_in_time_is_closed() {
+        let logs = Logs::capture(Level::DEBUG);
+
+        for sent in ["", "GET / HTTP/1.1\r\nHost: secret"] {
+            let mut connection = connect(SHORT).await;
+            let started = Instant::now();
+            connection.write_all(sent.as_bytes()).await.unwrap();
+
+            assert_eq!(read_until_closed(&mut connection).await, "", "{sent:?}");
+
+            assert!(started.elapsed() >= SHORT / 2, "{sent:?}");
+            let line = logs.take_one();
+            assert_eq!(line["level"], "DEBUG");
+            assert_eq!(line["message"], "connection closed");
+            assert_eq!(line["error"], "read header from client timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_can_be_reused_until_it_is_idle_for_too_long() {
+        let logs = Logs::capture(Level::INFO);
+        let mut connection = connect(SHORT * 4).await;
+
+        for _ in 0..2 {
+            connection
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(SHORT).await;
+        }
+
+        let received = read_until_closed(&mut connection).await;
+        assert_eq!(received.matches("Hello, world!").count(), 2, "{received}");
+        assert_eq!(logs.take().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_handler_can_take_longer_than_the_header_timeout() {
+        let _logs = Logs::capture(Level::INFO);
+        let mut connection = connect(SHORT).await;
+
+        connection
+            .write_all(b"GET /wait HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        let received = read_until_closed(&mut connection).await;
+        assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received}");
+        assert!(received.ends_with("waited"), "{received}");
     }
 
     #[tokio::test]

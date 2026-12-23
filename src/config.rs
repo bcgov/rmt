@@ -1,18 +1,23 @@
 use std::{
     ffi::OsString,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::RangeInclusive,
+    time::Duration,
 };
 
 use tracing::Level;
 
 const HTTP_HOST: &str = "HTTP_HOST";
 const HTTP_PORT: &str = "HTTP_PORT";
+const HTTP_REQUEST_TIMEOUT_MS: &str = "HTTP_REQUEST_TIMEOUT_MS";
 const LOG_LEVEL: &str = "LOG_LEVEL";
 
 /// Settings read once at startup.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     pub http_address: SocketAddr,
+    /// See "Request timeout" in `GLOSSARY.md`.
+    pub request_timeout: Duration,
     pub log_level: Level,
 }
 
@@ -20,6 +25,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             http_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+            request_timeout: Duration::from_secs(10),
             log_level: Level::INFO,
         }
     }
@@ -44,7 +50,13 @@ impl Config {
             "must be a whole number from 1 to 65535",
             parse_port,
         );
-
+        let request_timeout = read(
+            HTTP_REQUEST_TIMEOUT_MS,
+            lookup(HTTP_REQUEST_TIMEOUT_MS),
+            default.request_timeout,
+            "must be a whole number from 1 to 3600000",
+            parse_request_timeout,
+        );
         let log_level = read(
             LOG_LEVEL,
             lookup(LOG_LEVEL),
@@ -53,15 +65,21 @@ impl Config {
             parse_level,
         );
 
-        match (host, port, log_level) {
-            (Ok(host), Ok(port), Ok(log_level)) => Ok(Self {
+        match (host, port, request_timeout, log_level) {
+            (Ok(host), Ok(port), Ok(request_timeout), Ok(log_level)) => Ok(Self {
                 http_address: SocketAddr::new(host, port),
+                request_timeout,
                 log_level,
             }),
-            (host, port, log_level) => Err([host.err(), port.err(), log_level.err()]
-                .into_iter()
-                .flatten()
-                .collect()),
+            (host, port, request_timeout, log_level) => Err([
+                host.err(),
+                port.err(),
+                request_timeout.err(),
+                log_level.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()),
         }
     }
 }
@@ -88,11 +106,19 @@ fn parse_host(value: &str) -> Option<IpAddr> {
 }
 
 fn parse_port(value: &str) -> Option<u16> {
-    // `u16::from_str` also accepts a leading `+`.
+    parse_whole_number(value, 1..=65_535)?.try_into().ok()
+}
+
+fn parse_request_timeout(value: &str) -> Option<Duration> {
+    parse_whole_number(value, 1..=3_600_000).map(Duration::from_millis)
+}
+
+fn parse_whole_number(value: &str, valid: RangeInclusive<u64>) -> Option<u64> {
+    // `u64::from_str` also accepts a leading `+`.
     if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    value.parse().ok().filter(|port| *port != 0)
+    value.parse().ok().filter(|number| valid.contains(number))
 }
 
 fn parse_level(value: &str) -> Option<Level> {
@@ -116,7 +142,7 @@ pub struct InvalidSetting {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, ffi::OsString};
+    use std::{cell::RefCell, ffi::OsString, time::Duration};
 
     use tracing::Level;
 
@@ -124,6 +150,7 @@ mod tests {
 
     const HOST_ERROR: &str = "HTTP_HOST: must be an IPv4 or IPv6 address";
     const PORT_ERROR: &str = "HTTP_PORT: must be a whole number from 1 to 65535";
+    const TIMEOUT_ERROR: &str = "HTTP_REQUEST_TIMEOUT_MS: must be a whole number from 1 to 3600000";
     const LEVEL_ERROR: &str = "LOG_LEVEL: must be error, warn, info, debug or trace";
 
     fn load(variables: &[(&str, &str)]) -> Result<Config, Vec<String>> {
@@ -194,6 +221,41 @@ mod tests {
     }
 
     #[test]
+    fn request_timeout_defaults_to_ten_seconds_and_accepts_its_limits() {
+        let timeout = |variables: &[(&str, &str)]| load(variables).unwrap().request_timeout;
+
+        assert_eq!(timeout(&[]), Duration::from_secs(10));
+        for (value, expected) in [
+            ("1", Duration::from_millis(1)),
+            ("3600000", Duration::from_secs(60 * 60)),
+        ] {
+            assert_eq!(timeout(&[("HTTP_REQUEST_TIMEOUT_MS", value)]), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_request_timeouts_are_rejected() {
+        for value in [
+            "",
+            "0",
+            "3600001",
+            "99999999999999999999",
+            "-1",
+            "+80",
+            "80.0",
+            "10s",
+            " 80",
+            "80 ",
+        ] {
+            assert_eq!(
+                load(&[("HTTP_REQUEST_TIMEOUT_MS", value)]),
+                Err(vec![TIMEOUT_ERROR.to_owned()]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn log_level_defaults_to_info_and_accepts_every_level() {
         assert_eq!(load(&[]).unwrap().log_level, Level::INFO);
         for (value, level) in [
@@ -225,7 +287,10 @@ mod tests {
 
         let invalid = Config::load(|_| Some(OsString::from_vec(vec![0xff]))).unwrap_err();
 
-        assert_eq!(describe(invalid), [HOST_ERROR, PORT_ERROR, LEVEL_ERROR]);
+        assert_eq!(
+            describe(invalid),
+            [HOST_ERROR, PORT_ERROR, TIMEOUT_ERROR, LEVEL_ERROR]
+        );
     }
 
     #[test]
@@ -234,9 +299,10 @@ mod tests {
             load(&[
                 ("HTTP_HOST", "localhost"),
                 ("HTTP_PORT", "http"),
+                ("HTTP_REQUEST_TIMEOUT_MS", "10s"),
                 ("LOG_LEVEL", "INFO"),
             ]),
-            Err([HOST_ERROR, PORT_ERROR, LEVEL_ERROR]
+            Err([HOST_ERROR, PORT_ERROR, TIMEOUT_ERROR, LEVEL_ERROR]
                 .map(str::to_owned)
                 .to_vec())
         );
