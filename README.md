@@ -190,7 +190,7 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 3. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
 4. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
 
-The longest shutdown is therefore the delay plus the timeout.
+The longest shutdown is therefore the delay plus the timeout, and up to 20 milliseconds of cleanup if requests are cut off or stdout has stalled.
 
 A new connection whose client has sent only part of its first request's headers counts as running, until the [header timeout](#header-timeout) closes it. It has no request line if it is cut off.
 
@@ -224,7 +224,7 @@ Set a delay when a load balancer, reverse proxy or Kubernetes Service sends traf
 
 ### Choosing the shutdown timeout
 
-- **Keep the delay plus the timeout below the time that the platform allows.** After that time the platform kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default timeout of 20 and a delay of a few seconds. Docker allows only 10: raise it with `docker stop --timeout` or `stop_grace_period` in Docker Compose, or lower the shutdown timeout.
+- **Keep the delay plus the timeout below the time that the platform allows.** Leave room for the 20 milliseconds of cleanup, and a margin for scheduling. After the time that it allows, the platform kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default timeout of 20 and a delay of a few seconds. Docker allows only 10: raise it with `docker stop --timeout` or `stop_grace_period` in Docker Compose, or lower the shutdown timeout.
 - **Keep it above `HTTP_REQUEST_TIMEOUT_MS`**, so that every handler can finish or time out. A longer request timeout is allowed, but a slow request can then be cut off. The request timeout does not cover sending the response body, so a long download can be cut off with any values.
 
 ## Request body limit
