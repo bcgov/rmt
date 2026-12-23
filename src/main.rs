@@ -554,6 +554,9 @@ mod tests {
                 let logged = level >= Level::INFO || status == 500;
                 let request_line = lines.iter().find(|line| line["message"] == "request");
                 assert_eq!(request_line.is_some(), logged, "{level} {path}: {lines:?}");
+                if let Some(line) = request_line {
+                    assert_eq!(line["path"], path);
+                }
                 // Otherwise no line from a library would be checked.
                 let from_axum = lines.iter().any(|line| line["target"] == "axum::rejection");
                 assert_eq!(
