@@ -10,6 +10,7 @@ use tracing::Level;
 const HTTP_HOST: &str = "HTTP_HOST";
 const HTTP_PORT: &str = "HTTP_PORT";
 const HTTP_REQUEST_TIMEOUT_MS: &str = "HTTP_REQUEST_TIMEOUT_MS";
+const HTTP_REQUEST_BODY_LIMIT_BYTES: &str = "HTTP_REQUEST_BODY_LIMIT_BYTES";
 const LOG_LEVEL: &str = "LOG_LEVEL";
 
 /// Settings read once at startup.
@@ -18,6 +19,8 @@ pub struct Config {
     pub http_address: SocketAddr,
     /// See "Request timeout" in `GLOSSARY.md`.
     pub request_timeout: Duration,
+    /// In bytes. See "Request body limit" in `GLOSSARY.md`.
+    pub request_body_limit: usize,
     pub log_level: Level,
 }
 
@@ -26,6 +29,7 @@ impl Default for Config {
         Self {
             http_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
             request_timeout: Duration::from_secs(10),
+            request_body_limit: 1024 * 1024,
             log_level: Level::INFO,
         }
     }
@@ -57,6 +61,13 @@ impl Config {
             "must be a whole number from 1 to 3600000",
             parse_request_timeout,
         );
+        let request_body_limit = read(
+            HTTP_REQUEST_BODY_LIMIT_BYTES,
+            lookup(HTTP_REQUEST_BODY_LIMIT_BYTES),
+            default.request_body_limit,
+            "must be a whole number from 1 to 1073741824",
+            parse_request_body_limit,
+        );
         let log_level = read(
             LOG_LEVEL,
             lookup(LOG_LEVEL),
@@ -65,16 +76,20 @@ impl Config {
             parse_level,
         );
 
-        match (host, port, request_timeout, log_level) {
-            (Ok(host), Ok(port), Ok(request_timeout), Ok(log_level)) => Ok(Self {
-                http_address: SocketAddr::new(host, port),
-                request_timeout,
-                log_level,
-            }),
-            (host, port, request_timeout, log_level) => Err([
+        match (host, port, request_timeout, request_body_limit, log_level) {
+            (Ok(host), Ok(port), Ok(request_timeout), Ok(request_body_limit), Ok(log_level)) => {
+                Ok(Self {
+                    http_address: SocketAddr::new(host, port),
+                    request_timeout,
+                    request_body_limit,
+                    log_level,
+                })
+            }
+            (host, port, request_timeout, request_body_limit, log_level) => Err([
                 host.err(),
                 port.err(),
                 request_timeout.err(),
+                request_body_limit.err(),
                 log_level.err(),
             ]
             .into_iter()
@@ -111,6 +126,12 @@ fn parse_port(value: &str) -> Option<u16> {
 
 fn parse_request_timeout(value: &str) -> Option<Duration> {
     parse_whole_number(value, 1..=3_600_000).map(Duration::from_millis)
+}
+
+fn parse_request_body_limit(value: &str) -> Option<usize> {
+    parse_whole_number(value, 1..=1_073_741_824)?
+        .try_into()
+        .ok()
 }
 
 fn parse_whole_number(value: &str, valid: RangeInclusive<u64>) -> Option<u64> {
@@ -151,6 +172,8 @@ mod tests {
     const HOST_ERROR: &str = "HTTP_HOST: must be an IPv4 or IPv6 address";
     const PORT_ERROR: &str = "HTTP_PORT: must be a whole number from 1 to 65535";
     const TIMEOUT_ERROR: &str = "HTTP_REQUEST_TIMEOUT_MS: must be a whole number from 1 to 3600000";
+    const BODY_LIMIT_ERROR: &str =
+        "HTTP_REQUEST_BODY_LIMIT_BYTES: must be a whole number from 1 to 1073741824";
     const LEVEL_ERROR: &str = "LOG_LEVEL: must be error, warn, info, debug or trace";
 
     fn load(variables: &[(&str, &str)]) -> Result<Config, Vec<String>> {
@@ -256,6 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn request_body_limit_defaults_to_one_mebibyte_and_accepts_its_limits() {
+        let limit = |variables: &[(&str, &str)]| load(variables).unwrap().request_body_limit;
+
+        assert_eq!(limit(&[]), 1_048_576);
+        for (value, expected) in [("1", 1), ("1073741824", 1_073_741_824)] {
+            assert_eq!(limit(&[("HTTP_REQUEST_BODY_LIMIT_BYTES", value)]), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_request_body_limits_are_rejected() {
+        for value in [
+            "",
+            "0",
+            "1073741825",
+            "99999999999999999999",
+            "-1",
+            "+80",
+            "80.0",
+            "1MB",
+            " 80",
+            "80 ",
+        ] {
+            assert_eq!(
+                load(&[("HTTP_REQUEST_BODY_LIMIT_BYTES", value)]),
+                Err(vec![BODY_LIMIT_ERROR.to_owned()]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn log_level_defaults_to_info_and_accepts_every_level() {
         assert_eq!(load(&[]).unwrap().log_level, Level::INFO);
         for (value, level) in [
@@ -289,7 +344,13 @@ mod tests {
 
         assert_eq!(
             describe(invalid),
-            [HOST_ERROR, PORT_ERROR, TIMEOUT_ERROR, LEVEL_ERROR]
+            [
+                HOST_ERROR,
+                PORT_ERROR,
+                TIMEOUT_ERROR,
+                BODY_LIMIT_ERROR,
+                LEVEL_ERROR
+            ]
         );
     }
 
@@ -300,11 +361,18 @@ mod tests {
                 ("HTTP_HOST", "localhost"),
                 ("HTTP_PORT", "http"),
                 ("HTTP_REQUEST_TIMEOUT_MS", "10s"),
+                ("HTTP_REQUEST_BODY_LIMIT_BYTES", "1MB"),
                 ("LOG_LEVEL", "INFO"),
             ]),
-            Err([HOST_ERROR, PORT_ERROR, TIMEOUT_ERROR, LEVEL_ERROR]
-                .map(str::to_owned)
-                .to_vec())
+            Err([
+                HOST_ERROR,
+                PORT_ERROR,
+                TIMEOUT_ERROR,
+                BODY_LIMIT_ERROR,
+                LEVEL_ERROR
+            ]
+            .map(str::to_owned)
+            .to_vec())
         );
     }
 

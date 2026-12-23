@@ -15,3 +15,7 @@ _Avoid_: Trace ID, transaction ID, operation ID
 **Request timeout**:
 The longest a service may take from receiving a request's headers to having its response ready.
 _Avoid_: Deadline, which suggests a limit shared across services
+
+**Request body limit**:
+The largest request body, in bytes, that a service accepts.
+_Avoid_: Payload limit, upload limit
