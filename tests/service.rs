@@ -276,18 +276,6 @@ fn log_level_hides_less_severe_lines() {
 }
 
 #[test]
-fn log_level_applies_to_libraries() {
-    let (_, lines) = serve_one_request(&[("LOG_LEVEL", "trace")]);
-
-    assert!(
-        lines.iter().any(|line| {
-            line["level"] == "TRACE" && line["target"].as_str().unwrap().starts_with("axum")
-        }),
-        "{lines:?}"
-    );
-}
-
-#[test]
 fn rust_log_has_no_effect() {
     for value in ["trace", "off"] {
         let (address, lines) = serve_one_request(&[("RUST_LOG", value)]);

@@ -101,6 +101,7 @@ The service reads its settings from environment variables once, at startup. It s
 |---|---|---|
 | `HTTP_HOST` | An IPv4 or IPv6 address, such as `0.0.0.0` or `::1`. Hostnames, including `localhost`, are invalid. | `127.0.0.1` |
 | `HTTP_PORT` | A whole number from 1 to 65535 | `8080` |
+| `HTTP_REQUEST_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [timeouts](#timeouts). | `10000` |
 | `LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`, in lower case | `info` |
 
 Every setting follows the same rules:
@@ -130,6 +131,31 @@ Each line must be empty, a comment starting with `#`, or `NAME=value` with the n
 
 Add each new setting to `.env.example` with a value that is safe to publish.
 
+## Timeouts
+
+| Timeout | Limit | What happens |
+|---|---|---|
+| Request | `HTTP_REQUEST_TIMEOUT_MS`, 10 seconds by default | The client gets a 503 [error response](#error-responses) |
+| Header | 30 seconds | The connection is closed without a response |
+
+Neither can be switched off.
+
+### Request timeout
+
+The request timeout runs from when the headers have arrived until the response is ready to send, like `duration_ms` in the [request line](#request-lines). It includes the time a handler spends reading the request body, but not the time taken to send the response body, so long downloads and streams still work.
+
+It cancels the handler at its next `.await`, which does not undo or stop everything:
+
+- A write may have finished although the client got a 503. Design handlers that write data so that a retry is safe.
+- A task started with `tokio::spawn` keeps running.
+- Blocking code cannot be interrupted. The 503 is sent only once it returns, and not at all if the handler then finishes without another `.await`.
+
+### Header timeout
+
+The header timeout limits how long a client takes to send a request's headers. It also closes connections that send nothing, or stay idle for 30 seconds between requests. [ADR 0003](docs/adr/0003-own-connection-loop.md) explains why the service runs its own connection loop to do this.
+
+Set the idle timeout of a reverse proxy to less than 30 seconds. Otherwise the proxy can reuse a connection just as the service closes it, and return a 502.
+
 ## Logging
 
 The service logs to stdout, from the moment it starts, as one flat JSON object per line. There is no other format. Every line has these fields:
@@ -150,6 +176,7 @@ A line can have more fields, also top-level and in `snake_case`:
 | A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
 | A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms`, `error` |
+| A connection fails, or its [headers time out](#header-timeout) | `DEBUG` | `connection closed` | `error` |
 | Code panics | `ERROR` | `panic` | `error`, `location` |
 
 After either startup error the service exits with code 1 and prints nothing on stderr.
@@ -167,7 +194,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - The level is `ERROR` for a 5xx status and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
-- `error` is present only when a handler returned an unexpected error or panicked. It has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
+- `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
 - `path` leaves out the query string. The query string, headers and bodies are not in the line, because they may hold secrets.
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
@@ -201,7 +228,7 @@ Every panic logs one `ERROR` line, with the panic message in `error` and its sou
 
 ## Error responses
 
-Unknown paths, wrong methods, handlers that return an `Error` or panic, and 4xx or 5xx responses with an empty body all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
+Unknown paths, wrong methods, handlers that return an `Error`, panic or [time out](#request-timeout), and 4xx or 5xx responses with an empty body all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
 
 ```json
 {"request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","status":404,"title":"Not Found"}
@@ -222,6 +249,7 @@ To fail a request, return `Error` from the handler:
 |---|---|---|
 | `Error::NotFound` | 404 | Something the client asked for does not exist. Can have a `detail`. |
 | `Error::MethodNotAllowed` | 405 | The router returns it for wrong methods |
+| `Error::Timeout` | 503 | The service returns it when the [request timeout](#request-timeout) expires |
 | `Error::Internal` | 500 | Any unexpected error. `?` converts to it. |
 
 ```rust

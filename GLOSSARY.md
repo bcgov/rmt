@@ -11,3 +11,7 @@ _Avoid_: Trace ID, call ID
 **Correlation ID**:
 The identity of a whole operation, created by the first service it reaches and carried unchanged through every later service and message.
 _Avoid_: Trace ID, transaction ID, operation ID
+
+**Request timeout**:
+The longest a service may take from receiving a request's headers to having its response ready.
+_Avoid_: Deadline, which suggests a limit shared across services
