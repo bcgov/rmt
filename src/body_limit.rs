@@ -20,7 +20,7 @@ use crate::error::Error;
 
 /// What an Axum extractor sends when a body passes the limit. Nothing else identifies the
 /// response, so a test checks that this is still the text.
-const EXTRACTOR_REJECTION: &str = "Failed to buffer the request body: length limit exceeded";
+pub const EXTRACTOR_REJECTION: &str = "Failed to buffer the request body: length limit exceeded";
 
 /// Limits how many bytes a request body can have.
 pub async fn limit_body(limit: usize, request: Request, next: Next) -> Response {
@@ -68,7 +68,8 @@ fn is_returned_limit_error(response: &Response) -> bool {
         .any(|error| error.is::<LengthLimitError>())
 }
 
-/// Leaves the response as it was.
+/// Has to take the body to read it, then puts it back. If reading it fails, the response becomes
+/// an unexpected error, because the rest of its body is lost.
 async fn is_extractor_rejection(response: &mut Response) -> bool {
     let length = EXTRACTOR_REJECTION.len();
     if response.status() != StatusCode::PAYLOAD_TOO_LARGE

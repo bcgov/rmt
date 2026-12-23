@@ -134,7 +134,10 @@ mod tests {
     use tracing::{Level, subscriber::DefaultGuard};
     use uuid::{Uuid, Variant, Version};
 
-    use super::{error::Error, log_lines::log_lines, logging, routes, server, with_middleware};
+    use super::{
+        body_limit::EXTRACTOR_REJECTION, error::Error, log_lines::log_lines, logging, routes,
+        server, with_middleware,
+    };
 
     /// A timeout that a test waits for.
     const SHORT: Duration = Duration::from_millis(50);
@@ -358,8 +361,9 @@ mod tests {
                 .route(
                     "/own-response-of-same-length",
                     post(|body: Result<String, StringRejection>| async {
-                        let text = body.unwrap_err().body_text();
-                        (StatusCode::PAYLOAD_TOO_LARGE, "x".repeat(text.len()))
+                        body.unwrap_err();
+                        let text = "x".repeat(EXTRACTOR_REJECTION.len());
+                        (StatusCode::PAYLOAD_TOO_LARGE, text)
                     }),
                 )
                 .route(
@@ -998,7 +1002,7 @@ mod tests {
     async fn a_handler_that_catches_the_limit_error_chooses_its_response() {
         let _logs = Logs::capture(Level::INFO);
 
-        let same_length = "x".repeat(56);
+        let same_length = "x".repeat(EXTRACTOR_REJECTION.len());
         for (path, status, text) in [
             ("/own-response/200", 200, "chosen by the handler"),
             ("/own-response/413", 413, "chosen by the handler"),

@@ -187,24 +187,26 @@ impl Drop for Running {
     }
 }
 
-/// Sends `GET /` over a real connection.
-fn get_root(address: SocketAddr) -> io::Result<String> {
+const GET_ROOT: &str = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+/// Sends a request over a real connection, and reads until the service closes it.
+fn send(address: SocketAddr, request: &str) -> io::Result<String> {
     let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT)?;
     stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    stream.write_all(request.as_bytes())?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     Ok(response)
 }
 
 /// Waits until the port answers. Returns `None` if the service exits first.
-fn first_response(running: &mut Running, address: SocketAddr) -> Option<String> {
+fn first_response(running: &mut Running, address: SocketAddr, request: &str) -> Option<String> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         if running.child.try_wait().unwrap().is_some() {
             return None;
         }
-        match get_root(address) {
+        match send(address, request) {
             Ok(response) => return Some(response),
             Err(error) => assert!(Instant::now() < deadline, "no response: {error}"),
         }
@@ -213,10 +215,10 @@ fn first_response(running: &mut Running, address: SocketAddr) -> Option<String> 
 }
 
 /// Starts the service on a free port, sends it one request and stops it.
-/// Returns its address and log lines.
+/// Returns its address, the response and its log lines.
 ///
 /// Another process can take the port before the service opens it. Only then, retries.
-fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
+fn serve_request(variables: &[(&str, &str)], request: &str) -> (SocketAddr, String, Vec<Value>) {
     let logs_listening = !variables
         .iter()
         .any(|(name, value)| *name == "LOG_LEVEL" && ["error", "warn"].contains(value));
@@ -229,9 +231,9 @@ fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
         let response = if logs_listening {
             running
                 .wait_until_listening()
-                .then(|| get_root(address).unwrap())
+                .then(|| send(address, request).unwrap())
         } else {
-            first_response(&mut running, address)
+            first_response(&mut running, address, request)
         };
         let (lines, stderr) = running.stop_and_read();
 
@@ -242,12 +244,18 @@ fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
             continue;
         }
         let response = response.unwrap_or_else(|| panic!("did not start: {lines:?} {stderr}"));
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-        assert!(response.ends_with("\r\n\r\nHello, world!"), "{response}");
         assert_eq!(stderr, "");
-        return (address, lines);
+        return (address, response, lines);
     }
     panic!("no free port after {START_ATTEMPTS} attempts");
+}
+
+/// Serves one `GET /`, which must succeed.
+fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
+    let (address, response, lines) = serve_request(variables, GET_ROOT);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\nHello, world!"), "{response}");
+    (address, lines)
 }
 
 fn assert_listening_and_request_lines(address: SocketAddr, lines: &[Value]) {
@@ -264,6 +272,16 @@ fn a_normal_start_logs_the_listening_address_and_the_request() {
     let (address, lines) = serve_one_request(&[]);
 
     assert_listening_and_request_lines(address, &lines);
+}
+
+#[test]
+fn the_request_body_limit_is_read_from_its_variable() {
+    let request =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 17\r\n\r\n";
+
+    let (_, response, _) = serve_request(&[("HTTP_REQUEST_BODY_LIMIT_BYTES", "16")], request);
+
+    assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
 }
 
 #[test]

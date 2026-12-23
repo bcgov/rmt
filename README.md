@@ -159,14 +159,14 @@ Set the idle timeout of a reverse proxy to less than 30 seconds. Otherwise the p
 
 ## Request body limit
 
-No request body can be larger than `HTTP_REQUEST_BODY_LIMIT_BYTES`, 1 MiB by default. The limit covers every route, however the handler reads the body. It replaces Axum's own limit of 2 MB, and cannot be switched off.
+A handler can never read more of a request body than `HTTP_REQUEST_BODY_LIMIT_BYTES`, 1 MiB by default. The limit covers every route, however the handler reads the body. It replaces Axum's own limit of 2 MB, and cannot be switched off.
 
 | Request | What happens |
 |---|---|
 | Its `Content-Length` is over the limit | It is rejected before the handler runs |
 | It declares no length, and its body passes the limit | Reading the body fails at that point, so the handler may already have done some work |
 
-Both give the client the same 413 [error response](#error-responses), whether an extractor reads the body or the handler uses `?` on a raw read. A handler that catches the error itself chooses its own response.
+Both give the client the same 413 [error response](#error-responses), whether an extractor reads the body or the handler uses `?` on a raw read. A handler that catches the error itself chooses its own response, but if it returns the rejection of an Axum extractor as it is, the client still gets the standard 413.
 
 If a handler sets a smaller limit of its own, such as with `to_bytes(body, 1024)`, `?` turns that error into a 500, like any other unexpected error.
 
