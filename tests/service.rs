@@ -1,6 +1,7 @@
 //! The compiled program: what it logs and how it exits.
 
 mod common;
+// Not in `common`, because its other users would get unused code warnings.
 #[path = "common/http.rs"]
 mod http;
 

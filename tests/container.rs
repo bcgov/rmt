@@ -1,6 +1,7 @@
 //! The container image: what only packaging can break. Reached through the `docker` command, the
 //! published port, stdout and the exit code.
 
+// Not through `common`, whose other helpers would give unused code warnings here.
 #[path = "common/http.rs"]
 mod http;
 #[path = "common/log_lines.rs"]
