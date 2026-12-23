@@ -6,7 +6,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Output, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -113,6 +116,8 @@ fn a_port_that_cannot_be_opened_is_logged() {
 struct Running {
     child: Child,
     stdout: Receiver<String>,
+    /// Hold it to stop reading `stdout`.
+    reading: Arc<Mutex<()>>,
     /// Lines already received from `stdout`.
     read: Vec<String>,
 }
@@ -128,8 +133,12 @@ impl Running {
         // Read on a thread, because reading a pipe has no timeout.
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (sender, receiver) = mpsc::channel();
+        let reading = Arc::new(Mutex::new(()));
+        let may_read = Arc::clone(&reading);
         thread::spawn(move || {
             for line in stdout.lines() {
+                // Poisoned if a test failed while it held the lock.
+                drop(may_read.lock());
                 if sender.send(line.unwrap()).is_err() {
                     break;
                 }
@@ -138,6 +147,7 @@ impl Running {
         Self {
             child,
             stdout: receiver,
+            reading,
             read: Vec::new(),
         }
     }
@@ -413,7 +423,7 @@ fn messages(lines: &[Value]) -> Vec<&str> {
 #[test]
 fn a_signal_sent_as_soon_as_the_service_listens_stops_it() {
     for (name, signal) in [("TERM", "SIGTERM"), ("INT", "SIGINT")] {
-        let (address, running) = start(&[]);
+        let (_, running) = start(&[]);
 
         running.signal(name);
 
@@ -423,7 +433,6 @@ fn a_signal_sent_as_soon_as_the_service_listens_stops_it() {
         assert_eq!(lines[1]["level"], "INFO");
         assert_eq!(lines[1]["signal"], signal);
         assert_eq!(lines[2]["level"], "INFO");
-        assert!(TcpStream::connect(address).is_err());
     }
 }
 
@@ -432,7 +441,9 @@ fn send_unfinished_request(address: SocketAddr) -> TcpStream {
     let mut unfinished = TcpStream::connect(address).unwrap();
     unfinished.write_all(b"GET / HTTP/1.1\r\n").unwrap();
     // The service accepts connections in order, so this response shows that it has the first one.
+    // Another worker may still be about to read from it.
     send(address, GET_ROOT).unwrap();
+    thread::sleep(Duration::from_millis(50));
     unfinished
 }
 
@@ -445,7 +456,8 @@ fn the_shutdown_timeout_is_read_from_its_variable_and_cuts_off_connections() {
     running.signal("TERM");
 
     let (code, lines) = running.wait_for_exit();
-    assert!(started.elapsed() >= Duration::from_millis(200));
+    // Cutting requests off starts a little before the timeout, so that the exit is on time.
+    assert!(started.elapsed() >= Duration::from_millis(150));
     assert_eq!(code, Some(1), "{lines:?}");
     assert_eq!(
         messages(&lines),
@@ -485,5 +497,50 @@ fn a_second_signal_of_either_kind_stops_the_service_immediately() {
         assert_eq!(lines[3]["level"], "WARN");
         assert_eq!(lines[3]["signal"], signal);
         assert_eq!(lines[3]["connections"], 1);
+    }
+}
+
+/// Sends requests until the service cannot log one, because the pipe is full.
+fn fill_stdout(address: SocketAddr) {
+    let path = "x".repeat(8 * 1024);
+    let request = format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    for _ in 0..1000 {
+        let mut connection = TcpStream::connect(address).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        connection.write_all(request.as_bytes()).unwrap();
+        if connection.read(&mut [0]).is_err() {
+            return;
+        }
+    }
+    panic!("stdout is not full");
+}
+
+#[test]
+fn a_stalled_stdout_does_not_delay_the_exit() {
+    for (timeout, second_signal) in [("300", false), ("60000", true)] {
+        let (address, mut running) = start(&[("HTTP_SHUTDOWN_TIMEOUT_MS", timeout)]);
+        let reading = Arc::clone(&running.reading);
+        let stalled = reading.lock().unwrap();
+        fill_stdout(address);
+
+        running.signal("TERM");
+        thread::sleep(Duration::from_millis(100));
+        assert!(TcpStream::connect(address).is_err());
+        if second_signal {
+            running.signal("INT");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = running.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "still running");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(1));
+        drop(stalled);
     }
 }

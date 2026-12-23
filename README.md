@@ -186,26 +186,28 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 
 1. It logs `shutting down` and closes the port, so new connections are refused.
 2. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
-3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
+3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off. It covers the whole exit, so requests are cut off up to 50 milliseconds before it expires.
 
 A new connection whose client has sent only part of its first request's headers counts as running, until the [header timeout](#header-timeout) closes it. It has no request line if it is cut off.
 
 A second signal of either kind stops the service immediately.
 
-| How it ends | Last log line | Exit code |
+| How it ends | Log line | Exit code |
 |---|---|---|
 | Every request finished | `stopped` | 0 |
 | The timeout expired | `shutdown timed out` | 1 |
 | A second signal arrived | `shutdown interrupted` | 1 |
 
-Code 1 means that work may have been lost. The [request lines](#request-lines) of the requests that were cut off can follow the last line in the table. A request cut off before its response was ready has one at `WARN`, without a `status`.
+Code 1 means that work may have been lost. A request cut off before its response was ready has one at `WARN`, without a `status`.
 
 These are not waited for:
 
 - Tasks started with `tokio::spawn` or `spawn_blocking`. They stop wherever they are when the process exits.
 - Connections that a route has taken over, such as WebSockets.
 
-Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line. If it occupies every worker thread, the port closes only when one is free or the process exits.
+Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
+
+If nobody reads stdout, for example because a log collector has stalled, the last lines are lost. The process still exits by the shutdown timeout, or at once after a second signal.
 
 ### Choosing the shutdown timeout
 

@@ -10,7 +10,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     runtime::Handle,
     sync::watch,
-    task::JoinHandle,
 };
 
 /// What every connection should do.
@@ -23,48 +22,62 @@ enum Phase {
     CutOff,
 }
 
-/// How long to wait for connections to close after cutting them off. Only blocking code, which
-/// cannot be interrupted, takes this long.
-const CUT_OFF_LIMIT: Duration = Duration::from_millis(100);
-
-/// A running server.
+/// Serves connections as tasks on a runtime of its own.
 ///
 /// Used instead of `axum::serve`, which cannot limit how long headers take: see ADR 0003.
 pub struct Server {
-    accepting: JoinHandle<()>,
+    workers: Handle,
+    router: Router,
+    header_timeout: Duration,
     /// Each open connection holds one receiver, so they can be counted and waited for.
     phase: watch::Sender<Phase>,
 }
 
 impl Server {
-    /// Serves `router` on every connection, as tasks on `runtime`.
-    pub fn start(
-        runtime: &Handle,
-        listener: TcpListener,
-        router: Router,
-        header_timeout: Duration,
-    ) -> Self {
-        let phase = watch::Sender::new(Phase::Serve);
-        let accepting = runtime.spawn(accept(listener, router, header_timeout, phase.clone()));
-        Self { accepting, phase }
+    pub fn new(workers: Handle, router: Router, header_timeout: Duration) -> Self {
+        Self {
+            workers,
+            router,
+            header_timeout,
+            phase: watch::Sender::new(Phase::Serve),
+        }
     }
 
-    /// Closes the port and every idle connection. Running requests continue.
-    pub fn close(&self) {
-        // Drops the listener, once a worker is free to do it.
-        self.accepting.abort();
+    /// Accepts connections, until dropped.
+    ///
+    /// The caller owns `listener`, so that it can close the port even if no worker is free.
+    pub async fn accept(&self, listener: &mut TcpListener) -> ! {
+        loop {
+            // Axum's `accept`, unlike Tokio's, handles errors itself: it retries, after a pause
+            // if the process is out of resources.
+            let (stream, _) = Listener::accept(listener).await;
+            // The stream belongs to the caller's runtime. A worker adds it to its own.
+            match stream.into_std() {
+                Ok(stream) => drop(self.workers.spawn(serve_connection(
+                    stream,
+                    self.router.clone(),
+                    self.header_timeout,
+                    self.phase.subscribe(),
+                ))),
+                Err(error) => tracing::debug!(%error, "connection closed"),
+            }
+        }
+    }
+
+    /// Closes every idle connection. Running requests continue.
+    pub fn finish(&self) {
         self.phase.send_replace(Phase::Finish);
     }
 
-    /// Waits until the port and every connection are closed. Call [`Server::close`] first.
+    /// Closes every connection. Dropping a running request logs its line.
+    pub fn cut_off(&self) {
+        self.phase.send_replace(Phase::CutOff);
+    }
+
+    /// Waits until every connection is closed.
     ///
     /// A connection that a route has taken over, for example for WebSockets, does not count.
-    pub async fn closed(&mut self) {
-        // Until it ends, it can still add a connection.
-        if !self.accepting.is_finished() {
-            // Fails because it was aborted.
-            let _ = (&mut self.accepting).await;
-        }
+    pub async fn closed(&self) {
         self.phase.closed().await;
     }
 
@@ -72,40 +85,21 @@ impl Server {
     pub fn connections(&self) -> usize {
         self.phase.receiver_count()
     }
-
-    /// Closes every connection now. Dropping a running request logs its line.
-    pub async fn cut_off(mut self) {
-        self.phase.send_replace(Phase::CutOff);
-        // An error means that blocking code is still running. The process exits anyway.
-        let _ = tokio::time::timeout(CUT_OFF_LIMIT, self.closed()).await;
-    }
-}
-
-async fn accept(
-    mut listener: TcpListener,
-    router: Router,
-    header_timeout: Duration,
-    phase: watch::Sender<Phase>,
-) {
-    loop {
-        // Axum's `accept`, unlike Tokio's, handles errors itself: it retries, after a pause if
-        // the process is out of resources.
-        let (stream, _) = Listener::accept(&mut listener).await;
-        tokio::spawn(serve_connection(
-            stream,
-            router.clone(),
-            header_timeout,
-            phase.subscribe(),
-        ));
-    }
 }
 
 async fn serve_connection(
-    stream: TcpStream,
+    stream: std::net::TcpStream,
     router: Router,
     header_timeout: Duration,
     mut phase: watch::Receiver<Phase>,
 ) {
+    let stream = match TcpStream::from_std(stream) {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::debug!(%error, "connection closed");
+            return;
+        }
+    };
     let mut connection = pin!(
         http1::Builder::new()
             .timer(TokioTimer::new())

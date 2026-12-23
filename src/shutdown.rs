@@ -1,10 +1,30 @@
 use std::{io, process::ExitCode, time::Duration};
 
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{Signal, SignalKind, signal},
+    time::Instant,
+};
 
-use crate::server::Server;
+use crate::{logging::BackgroundWriter, server::Server};
 
-/// The signals that stop the service.
+/// A signal that stops the service.
+#[derive(Clone, Copy)]
+pub enum StopSignal {
+    Terminate,
+    Interrupt,
+}
+
+impl StopSignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Terminate => "SIGTERM",
+            Self::Interrupt => "SIGINT",
+        }
+    }
+}
+
+/// Receives every [`StopSignal`] sent to the process.
 pub struct Signals {
     terminate: Signal,
     interrupt: Signal,
@@ -19,43 +39,69 @@ impl Signals {
         })
     }
 
-    /// Waits for the next signal, and returns its name.
-    pub async fn next(&mut self) -> &'static str {
+    pub async fn next(&mut self) -> StopSignal {
         tokio::select! {
-            _ = self.terminate.recv() => "SIGTERM",
-            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => StopSignal::Terminate,
+            _ = self.interrupt.recv() => StopSignal::Interrupt,
         }
     }
 }
 
-/// Lets `server` run until a signal arrives, then stops it. Returns the exit code of the service:
-/// a failure if requests may have been cut off, by the timeout or by a second signal.
-///
-/// Run it on a runtime that no handler uses, so that blocking code cannot delay it.
-pub async fn stop_on_signal(
-    mut server: Server,
-    timeout: Duration,
-    mut next_signal: impl AsyncFnMut() -> &'static str,
-) -> ExitCode {
-    let signal = next_signal().await;
-    tracing::info!(signal, "shutting down");
-    server.close();
+/// How long closing connections and writing the last log lines can take, once requests are cut
+/// off. Only blocking code or a stalled stdout takes this long.
+const EXIT_LIMIT: Duration = Duration::from_millis(50);
 
-    tokio::select! {
+/// Serves connections from `listener` until a signal arrives, then stops. Returns the exit code of
+/// the service: a failure if requests may have been cut off, by the timeout or by a second signal.
+///
+/// Run it on a runtime that no handler uses, on a thread whose log lines go through `logs`.
+/// Otherwise blocking code or a stalled stdout can delay it.
+pub async fn serve_until_stopped(
+    server: Server,
+    mut listener: TcpListener,
+    timeout: Duration,
+    logs: BackgroundWriter,
+    mut next_signal: impl AsyncFnMut() -> StopSignal,
+) -> ExitCode {
+    let signal = tokio::select! {
+        biased;
+        signal = next_signal() => signal,
+        never = server.accept(&mut listener) => never,
+    };
+    tracing::info!(signal = signal.name(), "shutting down");
+    drop(listener);
+    server.finish();
+
+    // The process exits by then, so cutting requests off has to start a little earlier.
+    let deadline = Instant::now() + timeout;
+    let cut_off = deadline - EXIT_LIMIT.min(timeout / 2);
+    let (code, exit_by) = tokio::select! {
         biased;
         () = server.closed() => {
             tracing::info!("stopped");
-            return ExitCode::SUCCESS;
+            (ExitCode::SUCCESS, deadline)
         }
         signal = next_signal() => {
             let connections = server.connections();
-            tracing::warn!(signal, connections, "shutdown interrupted");
+            tracing::warn!(signal = signal.name(), connections, "shutdown interrupted");
+            (ExitCode::FAILURE, deadline.min(Instant::now() + EXIT_LIMIT))
         }
-        () = tokio::time::sleep(timeout) => {
+        () = tokio::time::sleep_until(cut_off) => {
             let connections = server.connections();
             tracing::warn!(connections, "shutdown timed out");
+            (ExitCode::FAILURE, deadline)
         }
+    };
+    server.cut_off();
+
+    let finish = async {
+        server.closed().await;
+        logs.flush().await;
+    };
+    tokio::select! {
+        biased;
+        // An error means that something is still blocked. The process exits anyway.
+        _ = tokio::time::timeout_at(exit_by, finish) => code,
+        _ = next_signal() => ExitCode::FAILURE,
     }
-    server.cut_off().await;
-    ExitCode::FAILURE
 }
