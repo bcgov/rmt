@@ -82,6 +82,7 @@ mod tests {
     use std::{
         cell::Cell,
         collections::HashSet,
+        convert::Infallible,
         fmt, io,
         process::Command,
         sync::{Arc, Mutex, Once},
@@ -93,8 +94,9 @@ mod tests {
         body::{Body, to_bytes},
         extract::Path,
         http::{HeaderValue, Request, Response, StatusCode, header},
-        routing::get,
+        routing::{get, head},
     };
+    use futures_util::stream;
     use serde_json::Value;
     use tower::ServiceExt;
     use tracing::{Level, subscriber::DefaultGuard};
@@ -199,6 +201,35 @@ mod tests {
                 .route(
                     "/status/{code}",
                     get(|Path(code): Path<u16>| async move { StatusCode::from_u16(code).unwrap() }),
+                )
+                .route(
+                    "/text-error",
+                    get(|| async { (StatusCode::NOT_FOUND, "no page") }),
+                )
+                .route(
+                    "/streamed-error",
+                    get(|| async {
+                        let chunks = stream::iter([Ok::<_, Infallible>("no page")]);
+                        (StatusCode::NOT_FOUND, Body::from_stream(chunks))
+                    }),
+                )
+                .route(
+                    "/busy/{length}",
+                    get(|Path(length): Path<String>| async {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [
+                                (header::ALLOW, "GET".to_owned()),
+                                (header::RETRY_AFTER, "30".to_owned()),
+                                (header::CONTENT_LENGTH, length),
+                            ],
+                        )
+                    }),
+                )
+                // Describes the body that a GET would return, as a file server does.
+                .route(
+                    "/head-error",
+                    head(|| async { (StatusCode::NOT_FOUND, [(header::CONTENT_LENGTH, "7")]) }),
                 )
                 .route(
                     "/slow",
@@ -560,6 +591,88 @@ mod tests {
         assert_eq!(header(&response, "allow"), "GET,HEAD");
         let body = error_body(response, 405, "Method Not Allowed").await;
         assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+    }
+
+    #[tokio::test]
+    async fn a_bare_error_status_returns_the_error_format() {
+        let logs = Logs::capture(Level::INFO);
+
+        for (status, title) in [
+            (400, "Bad Request"),
+            (404, "Not Found"),
+            (500, "Internal Server Error"),
+            (503, "Service Unavailable"),
+        ] {
+            let request = request("GET", &format!("/status/{status}"));
+            let response = send(router_with_test_routes(), request).await;
+
+            let line = logs.take_one();
+            assert_eq!(line["status"], status);
+            assert!(line.get("error").is_none(), "{line}");
+            let body = error_body(response, status, title).await;
+            assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_response_with_a_body_is_unchanged() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (method, path, content_type, length, body) in [
+            (
+                "GET",
+                "/text-error",
+                Some("text/plain; charset=utf-8"),
+                Some("7"),
+                "no page",
+            ),
+            ("GET", "/streamed-error", None, None, "no page"),
+            ("HEAD", "/head-error", None, Some("7"), ""),
+        ] {
+            let response = send(router_with_test_routes(), request(method, path)).await;
+
+            assert_eq!(response.status(), 404, "{path}");
+            let value = |name| response.headers().get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(value(header::CONTENT_TYPE), content_type, "{path}");
+            assert_eq!(value(header::CONTENT_LENGTH), length, "{path}");
+            let sent = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(sent, body, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_empty_responses_are_unchanged() {
+        let _logs = Logs::capture(Level::INFO);
+
+        // 499 and 599 are errors, but have no standard phrase to use as a title.
+        for status in [200, 204, 302, 304, 499, 599, 600] {
+            let request = request("GET", &format!("/status/{status}"));
+            let response = send(router_with_test_routes(), request).await;
+
+            assert_eq!(response.status(), status);
+            assert!(
+                !response.headers().contains_key(header::CONTENT_TYPE),
+                "{status}"
+            );
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert!(body.is_empty(), "{status}: {body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_error_status_keeps_the_headers_of_the_handler() {
+        let _logs = Logs::capture(Level::INFO);
+
+        // Any number of zeros is a valid length of zero.
+        for length in ["0", "00"] {
+            let request = request("GET", &format!("/busy/{length}"));
+            let response = send(router_with_test_routes(), request).await;
+
+            assert_eq!(header(&response, "allow"), "GET");
+            assert_eq!(header(&response, "retry-after"), "30");
+            // Also checks that the length is no longer the handler's.
+            error_body(response, 503, "Service Unavailable").await;
+        }
     }
 
     #[tokio::test]
