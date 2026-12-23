@@ -19,3 +19,11 @@ _Avoid_: Deadline, which suggests a limit shared across services
 **Request body limit**:
 The largest request body, in bytes, that a service accepts.
 _Avoid_: Payload limit, upload limit
+
+**Liveness**:
+Whether a service can still answer requests at all. The remedy for losing it is a restart, so it never depends on another service.
+_Avoid_: Health, which does not say whether to restart or send traffic elsewhere
+
+**Readiness**:
+Whether one instance of a service should receive new traffic now. The remedy for losing it is to send traffic elsewhere, not a restart.
+_Avoid_: Health, availability

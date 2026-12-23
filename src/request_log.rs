@@ -18,6 +18,12 @@ use crate::{
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
 
+/// Add it to a response as an [`axum::Extension`] to log its request line at `DEBUG` instead of
+/// `INFO`. For routes that are called often and tell little, such as health checks. An error
+/// status keeps its level.
+#[derive(Clone)]
+pub struct Quiet;
+
 /// Logs one line per request, once its response is ready to send. Adds the request's IDs to
 /// every line written during it, and to the response.
 pub async fn log_request(request: Request, next: Next) -> Response {
@@ -41,6 +47,7 @@ pub async fn log_request(request: Request, next: Next) -> Response {
         line.error =
             error::write_body(&mut response, &request_id).and_then(|error| error.logged_error());
         line.status = Some(response.status());
+        line.quiet = response.extensions().get::<Quiet>().is_some();
         response
     }
     .instrument(logging::request_span(ids))
@@ -82,6 +89,8 @@ struct RequestLine {
     started: Instant,
     /// `None` until the response is ready.
     status: Option<StatusCode>,
+    /// Whether the response has [`Quiet`].
+    quiet: bool,
     /// What went wrong, if it is the fault of the service.
     error: Option<String>,
 }
@@ -94,6 +103,7 @@ impl RequestLine {
             path: request.uri().path().to_owned(),
             started: Instant::now(),
             status: None,
+            quiet: false,
             error: None,
         }
     }
@@ -113,6 +123,9 @@ impl Drop for RequestLine {
             None => tracing::warn!(%method, path, duration_ms, "request"),
             Some(500..=599) => {
                 tracing::error!(%method, path, status, duration_ms, error, "request")
+            }
+            Some(..=399) if self.quiet => {
+                tracing::debug!(%method, path, status, duration_ms, "request")
             }
             Some(_) => tracing::info!(%method, path, status, duration_ms, "request"),
         }
