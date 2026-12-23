@@ -132,6 +132,28 @@ Each line must be empty, a comment starting with `#`, or `NAME=value` with the n
 
 Add each new setting to `.env.example` with a value that is safe to publish.
 
+## Health checks
+
+Two endpoints answer the two questions that a platform asks about an instance:
+
+| Endpoint | Question | If the check fails, the platform should |
+|---|---|---|
+| `GET /livez` | [Liveness](GLOSSARY.md): can the process still answer requests? | Restart the instance |
+| `GET /readyz` | [Readiness](GLOSSARY.md): should this instance receive new traffic now? | Send traffic to other instances |
+
+Both return 200 with content type `application/json` and this body:
+
+```json
+{"status":"ok"}
+```
+
+- **Never check a dependency in `/livez`.** An outage of that dependency would then restart every instance, which does not fix it and makes recovery slower.
+- `/readyz` always succeeds for now. Dependency checks arrive with the PostgreSQL [milestone](#roadmap), whose first real check will show what a way to register them needs.
+- There is no combined `/health`, because it would not say whether to restart the instance or send traffic elsewhere.
+- There is no startup endpoint, because the port opens only when the service is ready.
+- Both use `HTTP_PORT`, because a separate port could answer while the main one is stuck. They reveal nothing sensitive, but a proxy can block the paths.
+- Successful calls are logged at `DEBUG`, so they do not fill the logs at the default `LOG_LEVEL`. See [request lines](#request-lines).
+
 ## Timeouts
 
 | Timeout | Limit | What happens |
@@ -205,7 +227,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 {"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}
 ```
 
-- The level is `ERROR` for a 5xx status and `INFO` for any other.
+- The level is `ERROR` for a 5xx status, `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.

@@ -1,6 +1,7 @@
 mod body_limit;
 mod config;
 mod error;
+mod health;
 mod logging;
 mod request_log;
 mod server;
@@ -77,7 +78,10 @@ fn router(request_timeout: Duration, request_body_limit: usize) -> Router {
 }
 
 fn routes() -> Router {
-    Router::new().route("/", get(greet))
+    Router::new()
+        .route("/", get(greet))
+        .route("/livez", get(health::livez))
+        .route("/readyz", get(health::readyz))
 }
 
 /// Adds what every route shares, including unknown paths and wrong methods.
@@ -471,6 +475,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn liveness_and_readiness_return_ok_as_json_with_both_ids() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for path in ["/livez", "/readyz"] {
+            let response = send(router(), request("GET", path)).await;
+
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(header(&response, "content-type"), "application/json");
+            assert_generated(header(&response, "x-request-id"));
+            assert_generated(header(&response, "x-correlation-id"));
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, r#"{"status":"ok"}"#, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn every_request_logs_one_line() {
         let logs = Logs::capture(Level::INFO);
 
@@ -496,6 +516,47 @@ mod tests {
             assert_eq!(line["path"], path);
             assert_eq!(line["status"], status);
             assert!(line["duration_ms"].is_u64(), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_health_checks_log_one_line_at_debug() {
+        for path in ["/livez", "/readyz"] {
+            for method in ["GET", "HEAD"] {
+                let logs = Logs::capture(Level::DEBUG);
+                let response = send(router(), request(method, path)).await;
+
+                let line = logs.take_one();
+                assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
+                assert_eq!(line["level"], "DEBUG", "{line}");
+                assert_eq!(line["message"], "request");
+                assert_eq!(line["method"], method);
+                assert_eq!(line["path"], path);
+                assert_eq!(line["status"], 200);
+                assert!(line["duration_ms"].is_u64(), "{line}");
+                drop(logs);
+
+                let logs = Logs::capture(Level::INFO);
+                send(router(), request(method, path)).await;
+
+                assert_eq!(logs.take(), Vec::<Value>::new());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_health_checks_are_logged_at_info() {
+        let logs = Logs::capture(Level::INFO);
+
+        for path in ["/livez", "/readyz"] {
+            let response = send(router(), request("POST", path)).await;
+
+            let line = logs.take_one();
+            assert_eq!(line["level"], "INFO", "{line}");
+            assert_eq!(line["path"], path);
+            assert_eq!(line["status"], 405);
+            assert_eq!(header(&response, "allow"), "GET,HEAD");
+            error_body(response, 405, "Method Not Allowed").await;
         }
     }
 
