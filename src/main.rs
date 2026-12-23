@@ -1274,18 +1274,20 @@ mod tests {
         }
     }
 
-    /// Serves the test routes on a real port and returns a connection to it.
+    /// Serves the test routes on a real port. Returns its address too.
     ///
     /// The server runs on the test's thread, so its log lines are captured.
-    async fn connect(header_timeout: Duration) -> TcpStream {
+    async fn serve_test_routes(header_timeout: Duration) -> (SocketAddr, Server) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        Server::start(
-            &Handle::current(),
-            listener,
-            router_with_test_routes(),
-            header_timeout,
-        );
+        let router = router_with_test_routes();
+        let server = Server::start(&Handle::current(), listener, router, header_timeout);
+        (address, server)
+    }
+
+    /// Serves the test routes and returns a connection to them.
+    async fn connect(header_timeout: Duration) -> TcpStream {
+        let (address, _) = serve_test_routes(header_timeout).await;
         TcpStream::connect(address).await.unwrap()
     }
 
@@ -1376,19 +1378,6 @@ mod tests {
         assert!(received.ends_with("waited"), "{received}");
     }
 
-    /// Serves the test routes on a real port, on the test's thread. Returns its address too.
-    async fn serve_test_routes() -> (SocketAddr, Server) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = Server::start(
-            &Handle::current(),
-            listener,
-            router_with_test_routes(),
-            LONG,
-        );
-        (address, server)
-    }
-
     /// Opens a connection, sends a request that keeps it open, and waits until the server has it.
     async fn send_on_new_connection(address: SocketAddr, path: &str) -> TcpStream {
         let mut connection = TcpStream::connect(address).await.unwrap();
@@ -1415,7 +1404,7 @@ mod tests {
     #[tokio::test]
     async fn a_graceful_shutdown_finishes_running_requests_and_closes_the_rest_at_once() {
         let logs = Logs::capture(Level::INFO);
-        let (address, server) = serve_test_routes().await;
+        let (address, server) = serve_test_routes(LONG).await;
         let mut unused = TcpStream::connect(address).await.unwrap();
         let mut idle = send_on_new_connection(address, "/").await;
         let mut waiting = send_on_new_connection(address, "/wait").await;
@@ -1458,7 +1447,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_cut_off_by_the_shutdown_timeout_is_logged_once_without_a_status() {
         let logs = Logs::capture(Level::INFO);
-        let (address, server) = serve_test_routes().await;
+        let (address, server) = serve_test_routes(LONG).await;
         let mut connections = Vec::new();
         for _ in 0..2 {
             connections.push(send_on_new_connection(address, "/never").await);

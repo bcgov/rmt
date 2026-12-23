@@ -188,6 +188,8 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 2. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
 3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
 
+A new connection whose client has sent only part of its first request's headers counts as running, until the [header timeout](#header-timeout) closes it. It has no request line if it is cut off.
+
 A second signal of either kind stops the service immediately.
 
 | How it ends | Last log line | Exit code |
@@ -203,7 +205,7 @@ These are not waited for:
 - Tasks started with `tokio::spawn` or `spawn_blocking`. They stop wherever they are when the process exits.
 - Connections that a route has taken over, such as WebSockets.
 
-Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
+Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line. If it occupies every worker thread, the port closes only when one is free or the process exits.
 
 ### Choosing the shutdown timeout
 
@@ -256,7 +258,7 @@ After either startup error the service exits with code 1 and prints nothing on s
 
 ### Request lines
 
-Every request logs exactly one line, including those for unknown paths and wrong methods:
+Every request logs exactly one line, including those for unknown paths and wrong methods. The only exception is a request whose blocking code is still running when a [shutdown](#graceful-shutdown) ends the process:
 
 ```json
 {"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}

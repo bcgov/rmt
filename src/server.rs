@@ -51,7 +51,7 @@ impl Server {
 
     /// Closes the port and every idle connection. Running requests continue.
     pub fn close(&self) {
-        // Drops the listener.
+        // Drops the listener, once a worker is free to do it.
         self.accepting.abort();
         self.phase.send_replace(Phase::Finish);
     }
@@ -117,7 +117,7 @@ async fn serve_connection(
             .with_upgrades()
     );
     let result = tokio::select! {
-        // First, so that a request that has already arrived is started, not dropped.
+        // First, so that a request that Tokio already knows has arrived is started, not dropped.
         biased;
         result = connection.as_mut() => result,
         () = reached(&mut phase, Phase::Finish) => {
