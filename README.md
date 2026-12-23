@@ -534,7 +534,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make test-integration` | Run integration tests | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
 
-Run `make check` before opening a pull request. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database.
+Run `make check` before opening a pull request. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it on every pull request to `main`, and again on `main` after each merge.
 
 ### Local workflow
 
