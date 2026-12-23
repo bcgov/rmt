@@ -4,6 +4,8 @@ Read [README.md](README.md) before planning or implementing: it holds the design
 
 ## Workflow
 
+For the commands a person types to plan and build a milestone, see [`docs/workflow.md`](docs/workflow.md).
+
 1. **Issue**: start from a Gitea issue that describes the work.
 2. **Branch**: from an up-to-date `main`, create `<type>/<issue>-<slug>`, such as `feat/7-http-service`. Do this before running `/implement`, which commits to the current branch. Never commit to `main`.
 3. **Failing test first**: see it fail for the expected reason, then write the code that passes it.

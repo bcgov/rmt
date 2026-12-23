@@ -1,0 +1,64 @@
+# Milestone workflow
+
+The steps to type, in order. The skills run only when you type them.
+
+**Grill → Spec → Tickets → then for each ticket: Branch → Implement → Review → Merge**
+
+For a small, clear issue, skip planning and start at [Build](#build-once-per-ticket).
+
+## Where am I?
+
+| What you see in Gitea | Next step |
+|---|---|
+| No spec issue for the milestone | 1. Grill |
+| A spec issue, but no tickets | 3. Tickets |
+| Open tickets and no open pull request | 4. Branch, for the first unblocked ticket |
+| An open pull request | 6. Review |
+| All tickets closed | Check that the spec issue is closed and the README roadmap is ticked, then start the next milestone |
+
+## Plan: once per milestone
+
+Use one session for all three steps, because each builds on the conversation.
+
+| Step | Type | Your part |
+|---|---|---|
+| 1. Grill | `/mattpocock-skills:grill-with-docs <milestone> milestone in README.md` | Answer the questions. Change any recommendation you disagree with. |
+| 2. Spec | `/mattpocock-skills:to-spec` | Confirm how it will be tested. It publishes the spec as an issue. |
+| 3. Tickets | `/mattpocock-skills:to-tickets` | Check the size and order before you approve. It publishes one issue per ticket. |
+
+Before you close the session:
+
+- Remove `ready-for-agent` from the spec issue. Only tickets should have it.
+- Check that any new ADR or glossary entry is either written in a ticket or will be committed with the first one.
+
+## Build: once per ticket
+
+Use a new session for each ticket. Finish and merge one before starting the next.
+
+**4. Branch.** `/implement` commits to the current branch, so create it first:
+
+```sh
+git switch main && git pull
+git switch -c feat/<ticket>-<slug>
+claude
+```
+
+**5. Implement.** Always give the ticket link, not the spec link:
+
+```text
+/mattpocock-skills:implement <ticket link>
+```
+
+It writes the tests and code, reviews its own work and commits. If it stops before opening the pull request, ask it to open one.
+
+**6. Review.** Run Codex on the ticket's branch, even though `/implement` has already reviewed the work:
+
+```sh
+codex review --base main
+```
+
+Paste the findings into the ticket's session and have it fix the important ones.
+
+**7. Merge.** Once continuous integration passes, merge the pull request in Gitea. Then go back to step 4 for the next ticket.
+
+The last ticket's pull request also ticks the milestone in the README roadmap and closes the spec issue.
