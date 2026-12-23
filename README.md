@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first four milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, and structured [logging](#logging) with consistent [error responses](#error-responses). Later milestones are listed in the [roadmap](#roadmap).
+The first five milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), and a [minimal security baseline](#security-baseline). Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -209,7 +209,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
-- `path` leaves out the query string. The query string, headers and bodies are not in the line, because they may hold secrets.
+- `path` leaves out the query string. The query string, headers and bodies are not in the line, because they [may hold secrets](#secrets-in-logs).
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
 
@@ -238,7 +238,35 @@ Every panic logs one `ERROR` line, with the panic message in `error` and its sou
 
 - A panic in a handler returns a 500 [error response](#error-responses), and the service keeps running. Its request line is also at `ERROR`, with `the handler panicked` in `error`. This is the only case with two `ERROR` lines.
 - A panic outside a request has no `request_id` or `correlation_id`.
-- A panic message is logged as it is, so do not put secrets in one.
+- A panic message is logged as it is, so [keep secrets out of it](#secrets-in-logs).
+
+### Secrets in logs
+
+The service never logs a request's query string, headers or body, at any `LOG_LEVEL`. The one exception is a valid [correlation ID](#request-and-correlation-ids). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
+
+**Never put a secret, or request data that may hold one, in any of these places:**
+
+| Place | Why it is logged |
+|---|---|
+| A path | `path` is the real path, not the route's pattern. Accept a token in a header or the body, not in a route such as `/reset/{token}`. |
+| An error or any of its causes | `error` has the text of the whole chain when a handler returns an unexpected error |
+| A panic message | `error` has it as it is. This includes the errors that `unwrap` and `expect` print. |
+| Your own log calls | Every field and message is logged as it is |
+
+Errors are the easiest to miss, because a library's error text can contain its input. Parsing errors often do:
+
+```rust
+let pin: u16 = serde_json::from_str(r#""hunter2""#)?;
+// Logged: invalid type: string "hunter2", expected u16 at line 1 column 9
+```
+
+When the input may be secret, replace such an error with one that you write, instead of using `?` on it or adding it as a cause:
+
+```rust
+let pin: u16 = serde_json::from_str(body).map_err(|_| "the PIN is not a number")?;
+```
+
+Axum logs the text of a rejected extractor at `TRACE`. For extractors that parse, such as `Json` and `Query`, which need Axum features that are not enabled here, that text can contain the input too. Do not use `trace` where requests hold real secrets if you add them.
 
 ## Error responses
 
@@ -283,6 +311,20 @@ These error responses are sent unchanged:
 - A status without a standard phrase, such as 499, because it has no `title`.
 - The bare 4xx for a [malformed HTTP request](#request-lines), which never reaches the service.
 
+## Security baseline
+
+The service has [timeouts](#timeouts), a [request body limit](#request-body-limit) and a rule that [keeps secrets out of logs](#secrets-in-logs). These are not included:
+
+| Not included | Why |
+|---|---|
+| TLS | A reverse proxy usually handles it, along with the certificates |
+| Rate limiting | A reverse proxy usually handles it, and sees the traffic to every instance |
+| Connection limits | The right number depends on the service and its resources |
+| CORS | The allowed origins depend on the service, and only browser clients need it |
+| Security response headers, such as `X-Content-Type-Options` | The right set depends on what the service returns, and to whom |
+
+Without a proxy in front of it, the service has none of these protections.
+
 ## Roadmap
 
 Implement each milestone independently while preserving existing functionality.
@@ -308,7 +350,7 @@ Implement each milestone independently while preserving existing functionality.
   - Request and correlation IDs
   - Consistent error handling
 
-- [ ] **Minimal security baseline**
+- [x] **Minimal security baseline**
   - Request timeouts
   - Request body size limits
   - Secrets and sensitive data kept out of logs

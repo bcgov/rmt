@@ -526,17 +526,40 @@ mod tests {
 
     #[tokio::test]
     async fn query_headers_and_body_are_not_logged() {
-        let logs = Logs::capture(Level::INFO);
-        let request = Request::post("/?token=secret")
-            .header(header::AUTHORIZATION, "secret")
-            .body(Body::from("secret"))
-            .unwrap();
+        for level in [
+            Level::ERROR,
+            Level::WARN,
+            Level::INFO,
+            Level::DEBUG,
+            Level::TRACE,
+        ] {
+            let logs = Logs::capture(level);
 
-        send(router(), request).await;
+            for (path, body, status) in [
+                ("/read-body", &b"body-marker"[..], 200),
+                // Axum logs its own line about this one at `TRACE`.
+                ("/read-body", b"body-marker\xff", 400),
+                ("/unknown", b"body-marker", 404),
+                ("/", b"body-marker", 405),
+                ("/read-four-bytes", b"body-marker", 500),
+            ] {
+                let request = Request::post(format!("{path}?token=query-marker"))
+                    .header(header::AUTHORIZATION, "header-marker")
+                    .body(Body::from(body))
+                    .unwrap();
 
-        let line = logs.take_one();
-        assert_eq!(line["path"], "/");
-        assert!(!line.to_string().contains("secret"), "{line}");
+                let response = send(router_with_test_routes(), request).await;
+
+                assert_eq!(response.status(), status, "{path}");
+                let lines = logs.take();
+                let logged = level >= Level::INFO || status == 500;
+                let request_line = lines.iter().find(|line| line["message"] == "request");
+                assert_eq!(request_line.is_some(), logged, "{level} {path}: {lines:?}");
+                for line in lines {
+                    assert!(!line.to_string().contains("marker"), "{level}: {line}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1173,6 +1196,28 @@ mod tests {
             assert_eq!(line["level"], "DEBUG");
             assert_eq!(line["message"], "connection closed");
             assert_eq!(line["error"], "read header from client timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_request_is_logged_without_its_content() {
+        let logs = Logs::capture(Level::TRACE);
+
+        for sent in [
+            // No colon after the header's name.
+            "POST /?token=query-marker HTTP/1.1\r\nAuthorization header-marker\r\n\r\nbody-marker",
+            "POST /?token=query-marker HTTP/1.1\r\nContent-Length: header-marker\r\n\r\nbody-marker",
+            "POST /?token=query-marker HTTP/marker\r\n\r\n",
+        ] {
+            let mut connection = connect(LONG).await;
+            connection.write_all(sent.as_bytes()).await.unwrap();
+
+            let received = read_until_closed(&mut connection).await;
+
+            assert!(received.starts_with("HTTP/1.1 400 "), "{received}");
+            let line = logs.take_one();
+            assert_eq!(line["message"], "connection closed");
+            assert!(!line.to_string().contains("marker"), "{line}");
         }
     }
 
