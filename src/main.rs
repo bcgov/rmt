@@ -1511,6 +1511,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_that_finishes_just_before_the_shutdown_timeout_is_not_cut_off() {
+        let logs = Logs::capture(Level::INFO);
+        // `/wait` takes `SHORT * 3`, and has run for `SHORT` when the signal arrives.
+        let timeout = SHORT * 2 + Duration::from_millis(35);
+        let running = Running::start_test_routes(&logs.buffer, LONG, timeout).await;
+        let mut waiting = send_on_new_connection(running.address, "/wait").await;
+
+        running.signals.send(Terminate).unwrap();
+
+        let waited = read_until_closed(&mut waiting).await;
+        assert!(waited.ends_with("waited"), "{waited}");
+        assert_eq!(running.wait_for_exit().await, ExitCode::SUCCESS);
+    }
+
+    #[tokio::test]
     async fn a_request_cut_off_by_a_shutdown_is_logged_once_without_a_status() {
         let logs = Logs::capture(Level::INFO);
         for (timeout, signals, reason) in [
@@ -1588,7 +1603,7 @@ mod tests {
             let mut limit = timeout;
             if second_signal {
                 stopping = Instant::now();
-                limit = SHORT;
+                limit = Duration::ZERO;
                 running.signals.send(Interrupt).unwrap();
             }
             let code = running.wait_for_exit().await;

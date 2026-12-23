@@ -456,8 +456,7 @@ fn the_shutdown_timeout_is_read_from_its_variable_and_cuts_off_connections() {
     running.signal("TERM");
 
     let (code, lines) = running.wait_for_exit();
-    // Cutting requests off starts a little before the timeout, so that the exit is on time.
-    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(started.elapsed() >= Duration::from_millis(200));
     assert_eq!(code, Some(1), "{lines:?}");
     assert_eq!(
         messages(&lines),

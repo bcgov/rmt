@@ -186,7 +186,7 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 
 1. It logs `shutting down` and closes the port, so new connections are refused.
 2. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
-3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off. It covers the whole exit, so requests are cut off up to 50 milliseconds before it expires.
+3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
 
 A new connection whose client has sent only part of its first request's headers counts as running, until the [header timeout](#header-timeout) closes it. It has no request line if it is cut off.
 
@@ -207,7 +207,9 @@ These are not waited for:
 
 Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
 
-If nobody reads stdout, for example because a log collector has stalled, the last lines are lost. The process still exits by the shutdown timeout, or at once after a second signal.
+If nobody reads stdout, for example because a log collector has stalled, the last lines are lost, but the process still exits.
+
+After the timeout or a second signal, the process waits only for the requests that it cut off to log their lines. It gives up after 10 milliseconds without progress, which happens only if blocking code is running or stdout has stalled.
 
 ### Choosing the shutdown timeout
 

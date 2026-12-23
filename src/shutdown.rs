@@ -47,9 +47,9 @@ impl Signals {
     }
 }
 
-/// How long closing connections and writing the last log lines can take, once requests are cut
-/// off. Only blocking code or a stalled stdout takes this long.
-const EXIT_LIMIT: Duration = Duration::from_millis(50);
+/// How long to wait for something that should happen at once, before treating it as blocked: a
+/// connection that closes when it is cut off, or the last log lines.
+const BLOCKED_AFTER: Duration = Duration::from_millis(10);
 
 /// Serves connections from `listener` until a signal arrives, then stops. Returns the exit code of
 /// the service: a failure if requests may have been cut off, by the timeout or by a second signal.
@@ -72,36 +72,40 @@ pub async fn serve_until_stopped(
     drop(listener);
     server.finish();
 
-    // The process exits by then, so cutting requests off has to start a little earlier.
     let deadline = Instant::now() + timeout;
-    let cut_off = deadline - EXIT_LIMIT.min(timeout / 2);
-    let (code, exit_by) = tokio::select! {
+    tokio::select! {
         biased;
         () = server.closed() => {
             tracing::info!("stopped");
-            (ExitCode::SUCCESS, deadline)
+            return tokio::select! {
+                biased;
+                // An error means that stdout is blocked. The process exits anyway.
+                _ = tokio::time::timeout_at(deadline + BLOCKED_AFTER, logs.flush()) => {
+                    ExitCode::SUCCESS
+                }
+                _ = next_signal() => ExitCode::FAILURE,
+            };
         }
         signal = next_signal() => {
             let connections = server.connections();
             tracing::warn!(signal = signal.name(), connections, "shutdown interrupted");
-            (ExitCode::FAILURE, deadline.min(Instant::now() + EXIT_LIMIT))
         }
-        () = tokio::time::sleep_until(cut_off) => {
+        () = tokio::time::sleep_until(deadline) => {
             let connections = server.connections();
             tracing::warn!(connections, "shutdown timed out");
-            (ExitCode::FAILURE, deadline)
         }
-    };
-    server.cut_off();
-
-    let finish = async {
-        server.closed().await;
-        logs.flush().await;
-    };
-    tokio::select! {
-        biased;
-        // An error means that something is still blocked. The process exits anyway.
-        _ = tokio::time::timeout_at(exit_by, finish) => code,
-        _ = next_signal() => ExitCode::FAILURE,
     }
+
+    server.cut_off();
+    // Lets each request that was cut off log its line. Those that do not close are running
+    // blocking code.
+    loop {
+        let before = server.connections();
+        let closed = tokio::time::timeout(BLOCKED_AFTER, server.closed()).await;
+        if closed.is_ok() || server.connections() == before {
+            break;
+        }
+    }
+    let _ = tokio::time::timeout(BLOCKED_AFTER, logs.flush()).await;
+    ExitCode::FAILURE
 }
