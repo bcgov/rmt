@@ -1,3 +1,4 @@
+mod body_limit;
 mod config;
 mod error;
 mod logging;
@@ -63,11 +64,16 @@ async fn serve(config: Config) -> ExitCode {
 
     tracing::info!(%address, "listening");
 
-    server::run(listener, router(config.request_timeout), HEADER_TIMEOUT).await
+    server::run(
+        listener,
+        router(config.request_timeout, config.request_body_limit),
+        HEADER_TIMEOUT,
+    )
+    .await
 }
 
-fn router(request_timeout: Duration) -> Router {
-    with_middleware(request_timeout, routes())
+fn router(request_timeout: Duration, request_body_limit: usize) -> Router {
+    with_middleware(request_timeout, request_body_limit, routes())
 }
 
 fn routes() -> Router {
@@ -75,10 +81,13 @@ fn routes() -> Router {
 }
 
 /// Adds what every route shares, including unknown paths and wrong methods.
-fn with_middleware(request_timeout: Duration, routes: Router) -> Router {
+fn with_middleware(request_timeout: Duration, request_body_limit: usize, routes: Router) -> Router {
     routes
         .fallback(|| async { Error::NotFound { detail: None } })
         .method_not_allowed_fallback(|| async { Error::MethodNotAllowed })
+        .layer(middleware::from_fn(move |request, next| {
+            body_limit::limit_body(request_body_limit, request, next)
+        }))
         .layer(middleware::from_fn(move |request, next| {
             limit_duration(request_timeout, request, next)
         }))
@@ -103,19 +112,22 @@ mod tests {
         collections::HashSet,
         convert::Infallible,
         fmt, io,
+        pin::Pin,
         process::Command,
         sync::{Arc, Mutex, Once},
+        task::{Context, Poll},
         time::{Duration, Instant},
     };
 
     use axum::{
         Router,
-        body::{Body, to_bytes},
-        extract::Path,
+        body::{Body, Bytes, HttpBody, to_bytes},
+        extract::{Path, rejection::StringRejection},
         http::{HeaderValue, Request, Response, StatusCode, header},
         routing::{get, head, post},
     };
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
+    use hyper::body::{Frame, SizeHint};
     use serde_json::Value;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -125,12 +137,17 @@ mod tests {
     use tracing::{Level, subscriber::DefaultGuard};
     use uuid::{Uuid, Variant, Version};
 
-    use super::{error::Error, log_lines::log_lines, logging, routes, server, with_middleware};
+    use super::{
+        body_limit::EXTRACTOR_REJECTION, error::Error, log_lines::log_lines, logging, routes,
+        server, with_middleware,
+    };
 
     /// A timeout that a test waits for.
     const SHORT: Duration = Duration::from_millis(50);
     /// A timeout that no test reaches.
     const LONG: Duration = Duration::from_secs(60);
+    /// A request body limit that no test reaches.
+    const LARGE: usize = 1024 * 1024;
 
     /// Collects this thread's log lines. Each test runs on its own thread.
     ///
@@ -223,9 +240,13 @@ mod tests {
     }
 
     /// The real routes, and others that the service does not ship, behind the real middleware.
-    fn router_with_test_routes_and_timeout(request_timeout: Duration) -> Router {
+    fn router_with_test_routes_and_limits(
+        request_timeout: Duration,
+        request_body_limit: usize,
+    ) -> Router {
         with_middleware(
             request_timeout,
+            request_body_limit,
             routes()
                 .route(
                     "/status/{code}",
@@ -315,6 +336,40 @@ mod tests {
                 )
                 .route("/read-body", post(|body: String| async { body }))
                 .route(
+                    "/read-raw-body",
+                    post(|body: Body| async { Ok::<_, Error>(to_bytes(body, usize::MAX).await?) }),
+                )
+                .route(
+                    "/read-body-with-context",
+                    post(|body: Body| async {
+                        let read = to_bytes(body, usize::MAX).await;
+                        Ok::<_, Error>(read.map_err(ReadOrder)?)
+                    }),
+                )
+                .route(
+                    "/read-four-bytes",
+                    post(|body: Body| async { Ok::<_, Error>(to_bytes(body, 4).await?) }),
+                )
+                .route(
+                    "/own-response/{status}",
+                    post(|Path(status): Path<u16>, body: Body| async move {
+                        to_bytes(body, usize::MAX).await.unwrap_err();
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            "chosen by the handler",
+                        )
+                    }),
+                )
+                // As long as the text of Axum's extractors, so that only the content differs.
+                .route(
+                    "/own-response-of-same-length",
+                    post(|body: Result<String, StringRejection>| async {
+                        body.unwrap_err();
+                        let text = "x".repeat(EXTRACTOR_REJECTION.len());
+                        (StatusCode::PAYLOAD_TOO_LARGE, text)
+                    }),
+                )
+                .route(
                     "/slow-download",
                     get(|| async {
                         let chunks = stream::once(async {
@@ -343,19 +398,35 @@ mod tests {
         }
     }
 
+    /// Adds context to an error from reading a body.
+    #[derive(Debug)]
+    struct ReadOrder(axum::Error);
+
+    impl fmt::Display for ReadOrder {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("cannot read order")
+        }
+    }
+
+    impl std::error::Error for ReadOrder {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
     async fn load_order() -> Result<(), Error> {
         let refused = Caused("secret-host refused", None);
         let unread = Caused("cannot read row", Some(Box::new(refused)));
         Err(Caused("cannot load order", Some(Box::new(unread))))?
     }
 
-    /// The shipped routes, with a timeout that no test reaches.
+    /// The shipped routes, with limits that no test reaches.
     fn router() -> Router {
-        super::router(LONG)
+        super::router(LONG, LARGE)
     }
 
     fn router_with_test_routes() -> Router {
-        router_with_test_routes_and_timeout(LONG)
+        router_with_test_routes_and_limits(LONG, LARGE)
     }
 
     async fn send(router: Router, request: Request<Body>) -> Response<Body> {
@@ -792,7 +863,7 @@ mod tests {
             Request::post("/read-body").body(unfinished_body).unwrap(),
         ] {
             let path = request.uri().path().to_owned();
-            let sending = send(router_with_test_routes_and_timeout(SHORT), request);
+            let sending = send(router_with_test_routes_and_limits(SHORT, LARGE), request);
             // Fails instead of hanging if the request timeout does not work.
             let response = tokio::time::timeout(Duration::from_secs(5), sending)
                 .await
@@ -814,13 +885,249 @@ mod tests {
     #[tokio::test]
     async fn a_response_body_can_take_longer_than_the_request_timeout() {
         let _logs = Logs::capture(Level::INFO);
-        let router = router_with_test_routes_and_timeout(SHORT);
+        let router = router_with_test_routes_and_limits(SHORT, LARGE);
 
         let response = send(router, request("GET", "/slow-download")).await;
 
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"downloaded");
+    }
+
+    const LIMIT: usize = 16;
+
+    fn router_with_limit(request_body_limit: usize) -> Router {
+        router_with_test_routes_and_limits(LONG, request_body_limit)
+    }
+
+    /// A body without a declared length, sent in small chunks.
+    fn undeclared(length: usize) -> Body {
+        let chunks = vec![b'x'; length]
+            .chunks(7)
+            .map(|chunk| Ok::<_, Infallible>(chunk.to_vec()))
+            .collect::<Vec<_>>();
+        Body::from_stream(stream::iter(chunks))
+    }
+
+    async fn assert_body_too_large(response: Response<Body>, logs: &Logs) {
+        let line = logs.take_one();
+        assert_eq!(line["level"], "INFO");
+        assert_eq!(line["message"], "request");
+        assert_eq!(line["status"], 413);
+        assert!(line.get("error").is_none(), "{line}");
+        assert_eq!(line["request_id"], header(&response, "x-request-id"));
+        let body = error_body(response, 413, "Payload Too Large").await;
+        assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+    }
+
+    #[tokio::test]
+    async fn a_declared_length_over_the_limit_is_rejected_before_the_handler_runs() {
+        let logs = Logs::capture(Level::INFO);
+
+        // `/log` would write its own line, and the last path has no handler.
+        for (method, path) in [
+            ("GET", "/log"),
+            ("POST", "/read-body"),
+            ("POST", "/unknown"),
+        ] {
+            let mut request = request(method, path);
+            request
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(LIMIT + 1));
+
+            let response = send(router_with_limit(LIMIT), request).await;
+
+            assert_body_too_large(response, &logs).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_length_over_the_limit_is_rejected_when_the_raw_body_is_read() {
+        let logs = Logs::capture(Level::INFO);
+
+        for path in ["/read-raw-body", "/read-body-with-context"] {
+            let request = Request::post(path).body(undeclared(LIMIT + 1)).unwrap();
+
+            let response = send(router_with_limit(LIMIT), request).await;
+
+            assert_body_too_large(response, &logs).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_length_over_the_limit_is_rejected_by_an_extractor() {
+        let logs = Logs::capture(Level::INFO);
+        let request = Request::post("/read-body")
+            .body(undeclared(LIMIT + 1))
+            .unwrap();
+
+        let response = send(router_with_limit(LIMIT), request).await;
+
+        assert_body_too_large(response, &logs).await;
+    }
+
+    #[tokio::test]
+    async fn a_limit_above_the_default_of_axum_applies_to_extractors() {
+        let _logs = Logs::capture(Level::INFO);
+        const THREE_MIB: usize = 3 * 1024 * 1024;
+        let request = Request::post("/read-body")
+            .body(Body::from("x".repeat(THREE_MIB)))
+            .unwrap();
+
+        let response = send(router_with_limit(THREE_MIB), request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), THREE_MIB).await.unwrap();
+        assert_eq!(body.len(), THREE_MIB);
+    }
+
+    #[tokio::test]
+    async fn a_body_of_exactly_the_limit_is_accepted() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for path in ["/read-body", "/read-raw-body"] {
+            let declared = Request::post(path)
+                .header(header::CONTENT_LENGTH, LIMIT)
+                .body(Body::from("x".repeat(LIMIT)))
+                .unwrap();
+            let undeclared = Request::post(path).body(undeclared(LIMIT)).unwrap();
+            for request in [declared, undeclared] {
+                let response = send(router_with_limit(LIMIT), request).await;
+
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(body, "x".repeat(LIMIT), "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_catches_the_limit_error_chooses_its_response() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let same_length = "x".repeat(EXTRACTOR_REJECTION.len());
+        for (path, status, text) in [
+            ("/own-response/200", 200, "chosen by the handler"),
+            ("/own-response/413", 413, "chosen by the handler"),
+            ("/own-response-of-same-length", 413, &same_length),
+        ] {
+            let request = Request::post(path).body(undeclared(LIMIT + 1)).unwrap();
+
+            let response = send(router_with_limit(LIMIT), request).await;
+
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                header(&response, "content-type"),
+                "text/plain; charset=utf-8"
+            );
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, text, "{path}");
+        }
+    }
+
+    /// A streamed body that declares its length, as one from another service does.
+    struct Declared {
+        body: Body,
+        length: usize,
+    }
+
+    impl HttpBody for Declared {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+            Pin::new(&mut self.body).poll_frame(context)
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.length as u64)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_chosen_after_the_limit_error_can_be_streamed_slowly() {
+        let _logs = Logs::capture(Level::INFO);
+        // As long as the text of Axum's extractors, which makes the service look at the content.
+        let length = EXTRACTOR_REJECTION.len();
+
+        for sent_at_once in [0, 10] {
+            let route = post(move |body: Body| async move {
+                to_bytes(body, usize::MAX).await.unwrap_err();
+                let first = stream::iter((sent_at_once > 0).then(|| "x".repeat(sent_at_once)));
+                let rest = stream::once(async move {
+                    tokio::time::sleep(SHORT * 3).await;
+                    "x".repeat(length - sent_at_once)
+                });
+                let body = Body::from_stream(first.chain(rest).map(Ok::<_, Infallible>));
+                let body = Body::new(Declared { body, length });
+                (StatusCode::PAYLOAD_TOO_LARGE, body)
+            });
+            let router = with_middleware(SHORT, LIMIT, Router::new().route("/", route));
+            let request = Request::post("/").body(undeclared(LIMIT + 1)).unwrap();
+
+            let response = send(router, request).await;
+
+            assert_eq!(response.status(), 413, "{sent_at_once}");
+            assert_eq!(header(&response, "content-length"), length.to_string());
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, "x".repeat(length), "{sent_at_once}");
+        }
+    }
+
+    fn broken_body() -> Body {
+        Body::from_stream(stream::iter([Err::<&str, _>(Caused("body broke", None))]))
+    }
+
+    #[tokio::test]
+    async fn other_extractor_rejections_are_unchanged() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (body, text) in [
+            (
+                Body::from(&b"\xff"[..]),
+                "Request body didn't contain valid UTF-8",
+            ),
+            (broken_body(), "Failed to buffer the request body"),
+        ] {
+            let request = Request::post("/read-body").body(body).unwrap();
+
+            let response = send(router_with_limit(LIMIT), request).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{text}");
+            assert_eq!(
+                header(&response, "content-type"),
+                "text/plain; charset=utf-8"
+            );
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert!(body.starts_with(text.as_bytes()), "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_errors_from_reading_a_body_are_unexpected() {
+        let logs = Logs::capture(Level::INFO);
+
+        for (path, body, cause) in [
+            ("/read-raw-body", broken_body(), "body broke"),
+            // Within the request body limit, but not within the handler's own.
+            (
+                "/read-four-bytes",
+                undeclared(LIMIT),
+                "length limit exceeded",
+            ),
+        ] {
+            let request = Request::post(path).body(body).unwrap();
+
+            let response = send(router_with_limit(LIMIT), request).await;
+
+            let line = logs.take_one();
+            assert_eq!(line["level"], "ERROR");
+            assert!(line["error"].as_str().unwrap().contains(cause), "{line}");
+            error_body(response, 500, "Internal Server Error").await;
+        }
     }
 
     /// Serves the test routes on a real port and returns a connection to it.

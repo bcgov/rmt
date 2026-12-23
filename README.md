@@ -102,6 +102,7 @@ The service reads its settings from environment variables once, at startup. It s
 | `HTTP_HOST` | An IPv4 or IPv6 address, such as `0.0.0.0` or `::1`. Hostnames, including `localhost`, are invalid. | `127.0.0.1` |
 | `HTTP_PORT` | A whole number from 1 to 65535 | `8080` |
 | `HTTP_REQUEST_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [timeouts](#timeouts). | `10000` |
+| `HTTP_REQUEST_BODY_LIMIT_BYTES` | A whole number from 1 to 1073741824 (1 GiB), in bytes. See [request body limit](#request-body-limit). | `1048576` (1 MiB) |
 | `LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`, in lower case | `info` |
 
 Every setting follows the same rules:
@@ -155,6 +156,19 @@ Cancellation is cooperative: it takes effect only when the handler yields contro
 The header timeout limits how long a client takes to send a request's headers. It also closes connections that send nothing, or stay idle for 30 seconds between requests. [ADR 0003](docs/adr/0003-own-connection-loop.md) explains why the service runs its own connection loop to do this.
 
 Set the idle timeout of a reverse proxy to less than 30 seconds. Otherwise the proxy can reuse a connection just as the service closes it, and return a 502.
+
+## Request body limit
+
+A handler can never read more of a request body than `HTTP_REQUEST_BODY_LIMIT_BYTES`, 1 MiB by default. The limit covers every route, however the handler reads the body. It replaces Axum's own limit of 2 MB, and cannot be switched off.
+
+| Request | What happens |
+|---|---|
+| Its `Content-Length` is over the limit | It is rejected before the handler runs |
+| It declares no length, and its body passes the limit | Reading the body fails at that point, so the handler may already have done some work |
+
+Both give the client the same 413 [error response](#error-responses), whether an extractor reads the body or the handler uses `?` on a raw read. A handler that catches the error itself chooses its own response, but if it returns the rejection of an Axum extractor as it is, the client still gets the standard 413.
+
+If a handler sets a smaller limit of its own, such as with `to_bytes(body, 1024)`, `?` turns that error into a 500, like any other unexpected error.
 
 ## Logging
 
@@ -228,7 +242,7 @@ Every panic logs one `ERROR` line, with the panic message in `error` and its sou
 
 ## Error responses
 
-Unknown paths, wrong methods, handlers that return an `Error`, panic or [time out](#request-timeout), and 4xx or 5xx responses with an empty body all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
+Unknown paths, wrong methods, handlers that return an `Error`, panic or [time out](#request-timeout), requests over the [body limit](#request-body-limit), and 4xx or 5xx responses with an empty body all get the same [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, with content type `application/problem+json`:
 
 ```json
 {"request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","status":404,"title":"Not Found"}
@@ -249,6 +263,7 @@ To fail a request, return `Error` from the handler:
 |---|---|---|
 | `Error::NotFound` | 404 | Something the client asked for does not exist. Can have a `detail`. |
 | `Error::MethodNotAllowed` | 405 | The router returns it for wrong methods |
+| `Error::BodyTooLarge` | 413 | The service returns it when a request passes the [body limit](#request-body-limit) |
 | `Error::Timeout` | 503 | The service returns it when the [request timeout](#request-timeout) expires |
 | `Error::Internal` | 500 | Any unexpected error. `?` converts to it. |
 
@@ -264,7 +279,7 @@ A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, als
 
 These error responses are sent unchanged:
 
-- A response that already has a body, including the plain text of an Axum extractor that rejects its input. A streamed body of unknown length counts as one, even if it turns out to be empty.
+- A response that already has a body, including the plain text of an Axum extractor that rejects its input, such as invalid UTF-8. The exception is an extractor that passes the [body limit](#request-body-limit), which gets the standard 413. A streamed body of unknown length counts as one, even if it turns out to be empty.
 - A status without a standard phrase, such as 499, because it has no `title`.
 - The bare 4xx for a [malformed HTTP request](#request-lines), which never reaches the service.
 

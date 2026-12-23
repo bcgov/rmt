@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "tracing"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["service", "tokio"] }
 json-subscriber = "0.3.1"

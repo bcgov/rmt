@@ -17,6 +17,8 @@ pub enum Error {
         detail: Option<String>,
     },
     MethodNotAllowed,
+    /// The request body is larger than the request body limit.
+    BodyTooLarge,
     /// The request took longer than the request timeout.
     Timeout,
     /// Any unexpected error. The client never sees the cause, which goes to the request line.
@@ -28,16 +30,28 @@ impl Error {
         match self {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Timeout => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+
+    /// The error that a response came from, until [`write_body`] removes it.
+    pub fn of(response: &Response) -> Option<&Self> {
+        response.extensions().get::<Arc<Self>>().map(Arc::as_ref)
+    }
+
+    /// Turns a response into the one for this error, keeping its other headers.
+    pub fn replace(self, response: &mut Response) {
+        *response.status_mut() = self.status();
+        response.extensions_mut().insert(Arc::new(self));
     }
 
     /// What to log about an error that is the service's fault: for an unexpected error, the full
     /// chain of causes, outermost first.
     pub fn logged_error(&self) -> Option<String> {
         let error = match self {
-            Self::NotFound { .. } | Self::MethodNotAllowed => return None,
+            Self::NotFound { .. } | Self::MethodNotAllowed | Self::BodyTooLarge => return None,
             Self::Timeout => return Some("the request timed out".to_owned()),
             Self::Internal(error) => error,
         };
@@ -63,8 +77,8 @@ impl<E: Into<BoxError>> From<E> for Error {
 impl IntoResponse for Error {
     /// Leaves the body to [`write_body`], because it needs the request ID.
     fn into_response(self) -> Response {
-        let mut response = self.status().into_response();
-        response.extensions_mut().insert(Arc::new(self));
+        let mut response = Response::default();
+        self.replace(&mut response);
         response
     }
 }
