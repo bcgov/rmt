@@ -256,17 +256,18 @@ The service never logs a request's query string, headers or body, at any `LOG_LE
 Errors are the easiest to miss, because a library's error text can contain its input. Parsing errors often do:
 
 ```rust
-let pin: u16 = serde_json::from_str(r#""hunter2""#)?;
+// `stored` is a value that the service saved earlier: "hunter2"
+let pin: u16 = serde_json::from_str(&stored)?;
 // Logged: invalid type: string "hunter2", expected u16 at line 1 column 9
 ```
 
 When the input may be secret, replace such an error with one that you write, instead of using `?` on it or adding it as a cause:
 
 ```rust
-let pin: u16 = serde_json::from_str(body).map_err(|_| "the PIN is not a number")?;
+let pin: u16 = serde_json::from_str(&stored).map_err(|_| "the stored PIN is not a number")?;
 ```
 
-Axum logs the text of a rejected extractor at `TRACE`. For extractors that parse, such as `Json` and `Query`, which need Axum features that are not enabled here, that text can contain the input too. Do not use `trace` where requests hold real secrets if you add them.
+Axum logs why an extractor rejected a request at `TRACE`, and that text can contain the input too. `Json` and `Query` do this with the body and the query string. They need Axum features that are not enabled here. If you enable them, do not use `trace` where requests hold real secrets.
 
 ## Error responses
 
@@ -323,7 +324,7 @@ The service has [timeouts](#timeouts), a [request body limit](#request-body-limi
 | CORS | The allowed origins depend on the service, and only browser clients need it |
 | Security response headers, such as `X-Content-Type-Options` | The right set depends on what the service returns, and to whom |
 
-Without a proxy in front of it, the service has none of these protections.
+Add the ones your service needs, in a proxy or in the service itself.
 
 ## Roadmap
 

@@ -537,7 +537,6 @@ mod tests {
 
             for (path, body, status) in [
                 ("/read-body", &b"body-marker"[..], 200),
-                // Axum logs its own line about this one at `TRACE`.
                 ("/read-body", b"body-marker\xff", 400),
                 ("/unknown", b"body-marker", 404),
                 ("/", b"body-marker", 405),
@@ -555,6 +554,13 @@ mod tests {
                 let logged = level >= Level::INFO || status == 500;
                 let request_line = lines.iter().find(|line| line["message"] == "request");
                 assert_eq!(request_line.is_some(), logged, "{level} {path}: {lines:?}");
+                // Otherwise no line from a library would be checked.
+                let from_axum = lines.iter().any(|line| line["target"] == "axum::rejection");
+                assert_eq!(
+                    from_axum,
+                    level == Level::TRACE && status == 400,
+                    "{lines:?}"
+                );
                 for line in lines {
                     assert!(!line.to_string().contains("marker"), "{level}: {line}");
                 }

@@ -284,7 +284,8 @@ fn the_request_body_limit_is_read_from_its_variable() {
     assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
 }
 
-/// The program has no route that returns a 500. The tests in `src/main.rs` cover one.
+/// Covers lines from libraries, although none logs one for these requests today. The tests in
+/// `src/main.rs` cover a line from Axum, and a 500, which no route of the program returns.
 #[test]
 fn query_headers_and_body_are_not_logged_at_the_most_verbose_level() {
     let body = "body-marker";
