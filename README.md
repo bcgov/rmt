@@ -144,11 +144,11 @@ Neither can be switched off.
 
 The request timeout runs from when the headers have arrived until the response is ready to send, like `duration_ms` in the [request line](#request-lines). It includes the time a handler spends reading the request body, but not the time taken to send the response body, so long downloads and streams still work.
 
-It cancels the handler at its next `.await`, which does not undo or stop everything:
+Cancellation is cooperative: it takes effect only when the handler yields control to Tokio, at an `.await` that has to wait. It does not undo or stop everything:
 
 - A write may have finished although the client got a 503. Design handlers that write data so that a retry is safe.
 - A task started with `tokio::spawn` keeps running.
-- Blocking code cannot be interrupted. The 503 is sent only once it returns, and not at all if the handler then finishes without another `.await`.
+- Blocking code cannot be interrupted. A handler that does not yield can exceed the timeout and still complete successfully.
 
 ### Header timeout
 
