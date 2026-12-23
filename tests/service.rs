@@ -284,6 +284,48 @@ fn the_request_body_limit_is_read_from_its_variable() {
     assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
 }
 
+/// Covers lines from libraries, although none logs one for these requests today. The tests in
+/// `src/main.rs` cover a line from Axum, and a 500, which no route of the program returns.
+#[test]
+fn query_headers_and_body_are_not_logged_at_the_most_verbose_level() {
+    let body = "body-marker";
+    for (method, path, limit, status) in [
+        ("GET", "/", "16", 200),
+        ("GET", "/unknown", "16", 404),
+        ("POST", "/", "16", 405),
+        ("GET", "/", "4", 413),
+    ] {
+        let request = format!(
+            "{method} {path}?token=query-marker HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: close\r\nAuthorization: header-marker\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+
+        let (_, response, lines) = serve_request(
+            &[
+                ("LOG_LEVEL", "trace"),
+                ("HTTP_REQUEST_BODY_LIMIT_BYTES", limit),
+            ],
+            &request,
+        );
+
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["message"] == "request" && line["status"] == status),
+            "{lines:?}"
+        );
+        for line in lines {
+            assert!(!line.to_string().contains("marker"), "{line}");
+        }
+    }
+}
+
 #[test]
 fn log_level_hides_less_severe_lines() {
     for level in ["error", "warn"] {
