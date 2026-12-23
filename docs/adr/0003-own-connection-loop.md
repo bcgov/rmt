@@ -9,5 +9,5 @@ The service accepts connections in its own loop, built on `hyper` and `hyper-uti
 
 ## Consequences
 
-- Graceful shutdown must be built on this loop, because Axum's built-in version belongs to `axum::serve`.
+- Graceful shutdown must be built on this loop, because Axum's built-in version belongs to `axum::serve`. The helper in `hyper-util`, `GracefulShutdown`, does not accept an HTTP/1 connection that allows upgrades, so the loop tells its connections to stop through a Tokio `watch` channel.
 - The same timer closes idle keep-alive connections, so a proxy's idle timeout should be shorter than the header timeout.

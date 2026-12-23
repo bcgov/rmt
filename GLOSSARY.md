@@ -27,3 +27,11 @@ _Avoid_: Health, which does not say whether to restart or send traffic elsewhere
 **Readiness**:
 Whether one instance of a service should receive new traffic now. The remedy for losing it is to send traffic elsewhere, not a restart.
 _Avoid_: Health, availability
+
+**Graceful shutdown**:
+Stopping a service so that requests it has already received can still finish.
+_Avoid_: Draining, clean exit
+
+**Shutdown timeout**:
+The longest a service waits for received requests to finish once it has stopped accepting new ones.
+_Avoid_: Grace period, request timeout

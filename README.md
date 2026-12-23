@@ -103,6 +103,7 @@ The service reads its settings from environment variables once, at startup. It s
 | `HTTP_PORT` | A whole number from 1 to 65535 | `8080` |
 | `HTTP_REQUEST_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [timeouts](#timeouts). | `10000` |
 | `HTTP_REQUEST_BODY_LIMIT_BYTES` | A whole number from 1 to 1073741824 (1 GiB), in bytes. See [request body limit](#request-body-limit). | `1048576` (1 MiB) |
+| `HTTP_SHUTDOWN_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [graceful shutdown](#graceful-shutdown). | `20000` |
 | `LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`, in lower case | `info` |
 
 Every setting follows the same rules:
@@ -179,6 +180,36 @@ The header timeout limits how long a client takes to send a request's headers. I
 
 Set the idle timeout of a reverse proxy to less than 30 seconds. Otherwise the proxy can reuse a connection just as the service closes it, and return a 502.
 
+## Graceful shutdown
+
+On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish before it exits:
+
+1. It logs `shutting down` and closes the port, so new connections are refused.
+2. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
+3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
+
+A second signal of either kind stops the service immediately.
+
+| How it ends | Last log line | Exit code |
+|---|---|---|
+| Every request finished | `stopped` | 0 |
+| The timeout expired | `shutdown timed out` | 1 |
+| A second signal arrived | `shutdown interrupted` | 1 |
+
+Code 1 means that work may have been lost. The [request lines](#request-lines) of the requests that were cut off can follow the last line in the table. A request cut off before its response was ready has one at `WARN`, without a `status`.
+
+These are not waited for:
+
+- Tasks started with `tokio::spawn` or `spawn_blocking`. They stop wherever they are when the process exits.
+- Connections that a route has taken over, such as WebSockets.
+
+Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
+
+### Choosing the shutdown timeout
+
+- **Keep it below the time that the platform allows.** The platform then kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default of 20. Docker allows only 10: raise it with `docker stop --timeout` or `stop_grace_period` in Docker Compose, or lower the shutdown timeout.
+- **Keep it above `HTTP_REQUEST_TIMEOUT_MS`**, so that every handler can finish or time out. A longer request timeout is allowed, but a slow request can then be cut off. The request timeout does not cover sending the response body, so a long download can be cut off with any values.
+
 ## Request body limit
 
 A handler can never read more of a request body than `HTTP_REQUEST_BODY_LIMIT_BYTES`, 1 MiB by default. The limit covers every route, however the handler reads the body. It replaces Axum's own limit of 2 MB, and cannot be switched off.
@@ -213,6 +244,10 @@ A line can have more fields, also top-level and in `snake_case`:
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
 | A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms`, `error` |
 | A connection fails, or its [headers time out](#header-timeout) | `DEBUG` | `connection closed` | `error` |
+| `SIGTERM` or `SIGINT` starts a [graceful shutdown](#graceful-shutdown) | `INFO` | `shutting down` | `signal` |
+| Every request has finished, and the service exits | `INFO` | `stopped` | None |
+| The shutdown timeout expires | `WARN` | `shutdown timed out` | `connections`: how many were cut off |
+| A second signal arrives | `WARN` | `shutdown interrupted` | `signal`, `connections` |
 | Code panics | `ERROR` | `panic` | `error`, `location` |
 
 After either startup error the service exits with code 1 and prints nothing on stderr.
@@ -229,7 +264,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 
 - The level is `ERROR` for a 5xx status, `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
-- If the client disconnects before the response is ready, the level is `WARN` and there is no `status`.
+- If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
 - `path` leaves out the query string. The query string, headers and bodies are not in the line, because they [may hold secrets](#secrets-in-logs).
 

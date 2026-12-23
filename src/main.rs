@@ -5,6 +5,7 @@ mod health;
 mod logging;
 mod request_log;
 mod server;
+mod shutdown;
 
 #[cfg(test)]
 #[path = "../tests/common/log_lines.rs"]
@@ -20,8 +21,15 @@ use axum::{
     routing::get,
 };
 
+use tokio::{
+    net::TcpListener,
+    runtime::{Builder, Handle, Runtime},
+};
+
 use config::Config;
 use error::Error;
+use server::Server;
+use shutdown::Signals;
 
 /// How long a client can take to send a request's headers. Also closes idle connections, so a
 /// proxy's idle timeout should be shorter.
@@ -46,16 +54,32 @@ fn main() -> ExitCode {
 
     logging::init(config.log_level);
 
-    tokio::runtime::Builder::new_multi_thread()
+    // Handlers run on `workers`. Signals and the shutdown timeout have a runtime of their own, on
+    // this thread, because handlers that run blocking code can stop every worker.
+    let workers = runtime(&mut Builder::new_multi_thread());
+    let supervisor = runtime(&mut Builder::new_current_thread());
+
+    let code = serve(config, workers.handle(), &supervisor);
+    // Dropping it instead would wait for blocking code.
+    workers.shutdown_background();
+    code
+}
+
+fn runtime(builder: &mut Builder) -> Runtime {
+    builder
         .enable_all()
         .build()
         .expect("the async runtime should start")
-        .block_on(serve(config))
 }
 
-async fn serve(config: Config) -> ExitCode {
+fn serve(config: Config, workers: &Handle, supervisor: &Runtime) -> ExitCode {
+    // Before the port opens, so that no signal is missed once `listening` is logged.
+    let mut signals = supervisor
+        .block_on(async { Signals::listen() })
+        .expect("the signal handlers should be installed");
+
     let address = config.http_address;
-    let listener = match tokio::net::TcpListener::bind(address).await {
+    let listener = match workers.block_on(TcpListener::bind(address)) {
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!(%address, %error, "cannot open port");
@@ -65,12 +89,17 @@ async fn serve(config: Config) -> ExitCode {
 
     tracing::info!(%address, "listening");
 
-    server::run(
+    let server = Server::start(
+        workers,
         listener,
         router(config.request_timeout, config.request_body_limit),
         HEADER_TIMEOUT,
-    )
-    .await
+    );
+    supervisor.block_on(shutdown::stop_on_signal(
+        server,
+        config.shutdown_timeout,
+        async || signals.next().await,
+    ))
 }
 
 fn router(request_timeout: Duration, request_body_limit: usize) -> Router {
@@ -116,9 +145,10 @@ mod tests {
         collections::HashSet,
         convert::Infallible,
         fmt, io,
+        net::SocketAddr,
         pin::Pin,
-        process::Command,
-        sync::{Arc, Mutex, Once},
+        process::{Command, ExitCode},
+        sync::{Arc, Mutex, Once, mpsc},
         task::{Context, Poll},
         time::{Duration, Instant},
     };
@@ -136,6 +166,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        runtime::{Builder, Handle},
     };
     use tower::ServiceExt;
     use tracing::{Level, subscriber::DefaultGuard};
@@ -143,7 +174,7 @@ mod tests {
 
     use super::{
         body_limit::EXTRACTOR_REJECTION, error::Error, log_lines::log_lines, logging,
-        request_log::Quiet, routes, server, with_middleware,
+        request_log::Quiet, routes, server::Server, shutdown::stop_on_signal, with_middleware,
     };
 
     /// A timeout that a test waits for.
@@ -1249,11 +1280,12 @@ mod tests {
     async fn connect(header_timeout: Duration) -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(server::run(
+        Server::start(
+            &Handle::current(),
             listener,
             router_with_test_routes(),
             header_timeout,
-        ));
+        );
         TcpStream::connect(address).await.unwrap()
     }
 
@@ -1342,6 +1374,157 @@ mod tests {
         let received = read_until_closed(&mut connection).await;
         assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received}");
         assert!(received.ends_with("waited"), "{received}");
+    }
+
+    /// Serves the test routes on a real port, on the test's thread. Returns its address too.
+    async fn serve_test_routes() -> (SocketAddr, Server) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Server::start(
+            &Handle::current(),
+            listener,
+            router_with_test_routes(),
+            LONG,
+        );
+        (address, server)
+    }
+
+    /// Opens a connection, sends a request that keeps it open, and waits until the server has it.
+    async fn send_on_new_connection(address: SocketAddr, path: &str) -> TcpStream {
+        let mut connection = TcpStream::connect(address).await.unwrap();
+        connection
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(SHORT).await;
+        connection
+    }
+
+    /// Stops `server` with one signal, and never sends another.
+    async fn stop(server: Server, timeout: Duration) -> ExitCode {
+        let mut signals = vec!["SIGTERM"];
+        let stopping = stop_on_signal(server, timeout, async || match signals.pop() {
+            Some(signal) => signal,
+            None => std::future::pending().await,
+        });
+        tokio::time::timeout(Duration::from_secs(5), stopping)
+            .await
+            .expect("the server should stop")
+    }
+
+    #[tokio::test]
+    async fn a_graceful_shutdown_finishes_running_requests_and_closes_the_rest_at_once() {
+        let logs = Logs::capture(Level::INFO);
+        let (address, server) = serve_test_routes().await;
+        let mut unused = TcpStream::connect(address).await.unwrap();
+        let mut idle = send_on_new_connection(address, "/").await;
+        let mut waiting = send_on_new_connection(address, "/wait").await;
+        let mut downloading = send_on_new_connection(address, "/slow-download").await;
+
+        let clients = async {
+            // The signal arrives first, because `join` starts with it.
+            assert_eq!(read_until_closed(&mut unused).await, "");
+            assert!(
+                read_until_closed(&mut idle)
+                    .await
+                    .ends_with("Hello, world!")
+            );
+            assert!(TcpStream::connect(address).await.is_err());
+            // The other two requests are still running.
+            let lines = logs.take();
+            assert_eq!(
+                lines.last().unwrap()["message"],
+                "shutting down",
+                "{lines:?}"
+            );
+            (
+                read_until_closed(&mut waiting).await,
+                read_until_closed(&mut downloading).await,
+            )
+        };
+        let (code, (waited, downloaded)) = tokio::join!(stop(server, LONG), clients);
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(waited.ends_with("waited"), "{waited}");
+        // The last chunk, so the body is complete.
+        assert!(
+            downloaded.ends_with("downloaded\r\n0\r\n\r\n"),
+            "{downloaded}"
+        );
+        let lines = logs.take();
+        assert_eq!(lines.last().unwrap()["message"], "stopped", "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_off_by_the_shutdown_timeout_is_logged_once_without_a_status() {
+        let logs = Logs::capture(Level::INFO);
+        let (address, server) = serve_test_routes().await;
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            connections.push(send_on_new_connection(address, "/never").await);
+        }
+        assert_eq!(logs.take().len(), 2);
+
+        let code = stop(server, SHORT).await;
+
+        assert_eq!(code, ExitCode::FAILURE);
+        let lines = logs.take();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0]["message"], "shutting down");
+        assert_eq!(lines[1]["message"], "shutdown timed out");
+        assert_eq!(lines[1]["connections"], 2);
+        for line in &lines[2..] {
+            assert_eq!(line["level"], "WARN");
+            assert_eq!(line["message"], "request");
+            assert_eq!(line["path"], "/never");
+            assert!(line.get("status").is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn blocking_code_on_every_worker_does_not_delay_the_shutdown_timeout() {
+        let logs = Logs::capture(Level::INFO);
+        let buffer = logs.buffer.clone();
+        let workers = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .on_thread_start(move || {
+                let writer = buffer.clone();
+                let subscriber = logging::subscriber(Level::INFO, move || writer.clone());
+                // Applies until the thread ends.
+                std::mem::forget(tracing::subscriber::set_default(subscriber));
+            })
+            .build()
+            .unwrap();
+        let (started, has_started) = mpsc::channel();
+        let block = move || async move {
+            started.send(()).unwrap();
+            std::thread::sleep(LONG);
+        };
+        let router = with_middleware(LONG, LARGE, Router::new().route("/block", get(block)));
+        let listener = workers.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Server::start(workers.handle(), listener, router, LONG);
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        io::Write::write_all(
+            &mut client,
+            b"GET /block HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .unwrap();
+        has_started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let code = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stop(server, SHORT));
+        workers.shutdown_background();
+
+        assert_eq!(code, ExitCode::FAILURE);
+        let lines = logs.take();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1]["message"], "shutdown timed out");
+        assert_eq!(lines[1]["connections"], 1);
     }
 
     #[tokio::test]
