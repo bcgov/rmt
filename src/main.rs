@@ -15,7 +15,8 @@ use std::{process::ExitCode, time::Duration};
 
 use axum::{
     Router,
-    extract::Request,
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -30,7 +31,7 @@ use config::Config;
 use error::Error;
 use logging::BackgroundWriter;
 use server::Server;
-use shutdown::Signals;
+use shutdown::{Limits, Signals, Stopping};
 
 /// How long a client can take to send a request's headers. Also closes idle connections, so a
 /// proxy's idle timeout should be shorter.
@@ -99,33 +100,49 @@ fn serve(config: Config, workers: &Handle, supervisor: &Runtime) -> ExitCode {
             writer.clone()
         }));
 
+    let stopping = Stopping::default();
     let server = Server::new(
         workers.clone(),
-        router(config.request_timeout, config.request_body_limit),
+        router(
+            config.request_timeout,
+            config.request_body_limit,
+            stopping.clone(),
+        ),
         HEADER_TIMEOUT,
     );
     supervisor.block_on(shutdown::serve_until_stopped(
         server,
         listener,
-        config.shutdown_timeout,
+        stopping,
+        Limits {
+            delay: config.shutdown_delay,
+            timeout: config.shutdown_timeout,
+        },
         logs,
         async || signals.next().await,
     ))
 }
 
-fn router(request_timeout: Duration, request_body_limit: usize) -> Router {
-    with_middleware(request_timeout, request_body_limit, routes())
+fn router(request_timeout: Duration, request_body_limit: usize, stopping: Stopping) -> Router {
+    let routes = routes(stopping.clone());
+    with_middleware(request_timeout, request_body_limit, stopping, routes)
 }
 
-fn routes() -> Router {
+fn routes(stopping: Stopping) -> Router {
     Router::new()
         .route("/", get(greet))
         .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz))
+        .with_state(stopping)
 }
 
 /// Adds what every route shares, including unknown paths and wrong methods.
-fn with_middleware(request_timeout: Duration, request_body_limit: usize, routes: Router) -> Router {
+fn with_middleware(
+    request_timeout: Duration,
+    request_body_limit: usize,
+    stopping: Stopping,
+    routes: Router,
+) -> Router {
     routes
         .fallback(|| async { Error::NotFound { detail: None } })
         .method_not_allowed_fallback(|| async { Error::MethodNotAllowed })
@@ -136,6 +153,23 @@ fn with_middleware(request_timeout: Duration, request_body_limit: usize, routes:
             limit_duration(request_timeout, request, next)
         }))
         .layer(middleware::from_fn(request_log::log_request))
+        .layer(middleware::map_response_with_state(
+            stopping,
+            close_connection_when_stopping,
+        ))
+}
+
+/// Makes clients open a new connection for their next request, which can reach another instance.
+async fn close_connection_when_stopping(
+    State(stopping): State<Stopping>,
+    mut response: Response,
+) -> Response {
+    // A response that switches protocols needs its own `Connection` header.
+    if stopping.has_started() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let close = HeaderValue::from_static("close");
+        response.headers_mut().insert(header::CONNECTION, close);
+    }
+    response
 }
 
 /// Cancels a request whose response is not ready in time. The response body can take longer.
@@ -196,8 +230,9 @@ mod tests {
         routes,
         server::Server,
         shutdown::{
+            Limits,
             StopSignal::{self, Interrupt, Terminate},
-            serve_until_stopped,
+            Stopping, serve_until_stopped,
         },
         with_middleware,
     };
@@ -306,11 +341,13 @@ mod tests {
     fn router_with_test_routes_and_limits(
         request_timeout: Duration,
         request_body_limit: usize,
+        stopping: Stopping,
     ) -> Router {
         with_middleware(
             request_timeout,
             request_body_limit,
-            routes()
+            stopping.clone(),
+            routes(stopping)
                 .route(
                     "/status/{code}",
                     get(|Path(code): Path<u16>| async move { StatusCode::from_u16(code).unwrap() }),
@@ -403,6 +440,13 @@ mod tests {
                         "waited"
                     }),
                 )
+                .route(
+                    "/switch-protocols",
+                    get(|| async {
+                        let headers = [(header::CONNECTION, "upgrade"), (header::UPGRADE, "test")];
+                        (StatusCode::SWITCHING_PROTOCOLS, headers)
+                    }),
+                )
                 .route("/read-body", post(|body: String| async { body }))
                 .route(
                     "/read-raw-body",
@@ -491,11 +535,11 @@ mod tests {
 
     /// The shipped routes, with limits that no test reaches.
     fn router() -> Router {
-        super::router(LONG, LARGE)
+        super::router(LONG, LARGE, Stopping::default())
     }
 
     fn router_with_test_routes() -> Router {
-        router_with_test_routes_and_limits(LONG, LARGE)
+        router_with_test_routes_and_limits(LONG, LARGE, Stopping::default())
     }
 
     async fn send(router: Router, request: Request<Body>) -> Response<Body> {
@@ -621,6 +665,84 @@ mod tests {
             assert_eq!(line["status"], status);
             assert_eq!(line["level"], level, "{line}");
         }
+    }
+
+    /// The shipped and the test routes, after the service has been told to stop.
+    fn stopping_router(request_timeout: Duration) -> Router {
+        let stopping = Stopping::default();
+        let router = router_with_test_routes_and_limits(request_timeout, LARGE, stopping.clone());
+        // Afterwards, because the router must notice the change.
+        stopping.start();
+        router
+    }
+
+    #[tokio::test]
+    async fn a_stopping_service_is_alive_but_not_ready() {
+        let logs = Logs::capture(Level::INFO);
+
+        let live = send(stopping_router(LONG), request("GET", "/livez")).await;
+        assert_eq!(live.status(), StatusCode::OK);
+        assert_eq!(logs.take(), Vec::<Value>::new());
+
+        let ready = send(stopping_router(LONG), request("GET", "/readyz")).await;
+        let line = logs.take_one();
+        assert_eq!(line["level"], "INFO", "{line}");
+        assert_eq!(line["message"], "request");
+        assert_eq!(line["path"], "/readyz");
+        assert_eq!(line["status"], 503);
+        assert!(line.get("error").is_none(), "{line}");
+        let body = error_body(ready, 503, "Service Unavailable").await;
+        assert_eq!(body["detail"], "the service is shutting down");
+    }
+
+    #[tokio::test]
+    async fn other_server_errors_of_a_stopping_service_are_logged_at_error() {
+        let logs = Logs::capture(Level::INFO);
+
+        for (path, status) in [
+            ("/status/503", 503),
+            ("/quiet/503", 503),
+            ("/unexpected", 500),
+            ("/never", 503),
+        ] {
+            send(stopping_router(SHORT), request("GET", path)).await;
+
+            let lines = logs.take();
+            let line = lines.last().unwrap();
+            assert_eq!(line["status"], status, "{line}");
+            assert_eq!(line["level"], "ERROR", "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_stopping_service_asks_clients_to_close_their_connections() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/livez"),
+            ("GET", "/readyz"),
+            ("GET", "/unknown"),
+            ("POST", "/"),
+            ("GET", "/never"),
+            ("GET", "/panic"),
+        ] {
+            let router = router_with_test_routes_and_limits(SHORT, LARGE, Stopping::default());
+            let response = send(router, request(method, path)).await;
+            assert!(!response.headers().contains_key("connection"), "{path}");
+
+            let response = send(stopping_router(SHORT), request(method, path)).await;
+            assert_eq!(header(&response, "connection"), "close", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopping_service_can_still_switch_protocols() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let response = send(stopping_router(LONG), request("GET", "/switch-protocols")).await;
+
+        assert_eq!(header(&response, "connection"), "upgrade");
     }
 
     #[tokio::test]
@@ -1035,7 +1157,10 @@ mod tests {
             Request::post("/read-body").body(unfinished_body).unwrap(),
         ] {
             let path = request.uri().path().to_owned();
-            let sending = send(router_with_test_routes_and_limits(SHORT, LARGE), request);
+            let sending = send(
+                router_with_test_routes_and_limits(SHORT, LARGE, Stopping::default()),
+                request,
+            );
             // Fails instead of hanging if the request timeout does not work.
             let response = tokio::time::timeout(Duration::from_secs(5), sending)
                 .await
@@ -1057,7 +1182,7 @@ mod tests {
     #[tokio::test]
     async fn a_response_body_can_take_longer_than_the_request_timeout() {
         let _logs = Logs::capture(Level::INFO);
-        let router = router_with_test_routes_and_limits(SHORT, LARGE);
+        let router = router_with_test_routes_and_limits(SHORT, LARGE, Stopping::default());
 
         let response = send(router, request("GET", "/slow-download")).await;
 
@@ -1069,7 +1194,7 @@ mod tests {
     const LIMIT: usize = 16;
 
     fn router_with_limit(request_body_limit: usize) -> Router {
-        router_with_test_routes_and_limits(LONG, request_body_limit)
+        router_with_test_routes_and_limits(LONG, request_body_limit, Stopping::default())
     }
 
     /// A body without a declared length, sent in small chunks.
@@ -1237,7 +1362,12 @@ mod tests {
                 let body = Body::new(Declared { body, length });
                 (StatusCode::PAYLOAD_TOO_LARGE, body)
             });
-            let router = with_middleware(SHORT, LIMIT, Router::new().route("/", route));
+            let router = with_middleware(
+                SHORT,
+                LIMIT,
+                Stopping::default(),
+                Router::new().route("/", route),
+            );
             let request = Request::post("/").body(undeclared(LIMIT + 1)).unwrap();
 
             let response = send(router, request).await;
@@ -1315,10 +1445,12 @@ mod tests {
         async fn start(
             logs: &Buffer,
             workers: Handle,
-            router: Router,
+            router: impl FnOnce(Stopping) -> Router,
             header_timeout: Duration,
-            shutdown_timeout: Duration,
+            limits: Limits,
         ) -> Self {
+            let stopping = Stopping::default();
+            let router = router(stopping.clone());
             let logs = logs.clone();
             let server = Server::new(workers, router, header_timeout);
             let (signals, mut received) = unbounded_channel();
@@ -1334,7 +1466,8 @@ mod tests {
                 let code = supervisor.block_on(serve_until_stopped(
                     server,
                     listener,
-                    shutdown_timeout,
+                    stopping,
+                    limits,
                     // Unused, because `logs` gets the lines directly.
                     BackgroundWriter::start(io::sink()),
                     async || match received.recv().await {
@@ -1358,9 +1491,20 @@ mod tests {
             header_timeout: Duration,
             shutdown_timeout: Duration,
         ) -> Self {
-            let router = router_with_test_routes();
-            let workers = Handle::current();
-            Self::start(logs, workers, router, header_timeout, shutdown_timeout).await
+            let limits = Limits {
+                delay: Duration::ZERO,
+                timeout: shutdown_timeout,
+            };
+            Self::start_with_limits(logs, header_timeout, limits).await
+        }
+
+        async fn start_with_limits(
+            logs: &Buffer,
+            header_timeout: Duration,
+            limits: Limits,
+        ) -> Self {
+            let router = |stopping| router_with_test_routes_and_limits(LONG, LARGE, stopping);
+            Self::start(logs, Handle::current(), router, header_timeout, limits).await
         }
 
         async fn wait_for_exit(self) -> ExitCode {
@@ -1558,6 +1702,115 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn requests_are_served_during_the_shutdown_delay_and_then_close_their_connections() {
+        let logs = Logs::capture(Level::INFO);
+        let limits = Limits {
+            delay: SHORT * 8,
+            timeout: LONG,
+        };
+        let running = Running::start_with_limits(&logs.buffer, LONG, limits).await;
+        let address = running.address;
+        let mut idle = send_on_new_connection(address, "/").await;
+        let mut waiting = send_on_new_connection(address, "/wait").await;
+
+        let stopping = Instant::now();
+        running.signals.send(Terminate).unwrap();
+        tokio::time::sleep(SHORT).await;
+
+        // None of these requests asks for its connection to be closed.
+        let mut new = send_on_new_connection(address, "/").await;
+        let mut ready = send_on_new_connection(address, "/readyz").await;
+        idle.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let new = read_until_closed(&mut new).await;
+        let ready = read_until_closed(&mut ready).await;
+        let reused = read_until_closed(&mut idle).await;
+        let waited = read_until_closed(&mut waiting).await;
+        assert!(stopping.elapsed() < limits.delay, "the delay is over");
+
+        assert!(new.starts_with("HTTP/1.1 200 OK\r\n"), "{new}");
+        assert!(new.contains("\r\nconnection: close\r\n"), "{new}");
+        assert!(new.ends_with("Hello, world!"), "{new}");
+        assert!(ready.starts_with("HTTP/1.1 503 "), "{ready}");
+        assert!(ready.contains("\r\nconnection: close\r\n"), "{ready}");
+        // The first response is from before the signal.
+        let (before, after) = reused.split_once("Hello, world!").unwrap();
+        assert!(!before.contains("connection:"), "{before}");
+        assert!(after.starts_with("HTTP/1.1 200 OK\r\n"), "{after}");
+        assert!(after.contains("\r\nconnection: close\r\n"), "{after}");
+        // This request started before the signal.
+        assert!(waited.contains("\r\nconnection: close\r\n"), "{waited}");
+        assert!(waited.ends_with("waited"), "{waited}");
+
+        assert_eq!(running.wait_for_exit().await, ExitCode::SUCCESS);
+        assert!(stopping.elapsed() >= limits.delay);
+        assert!(TcpStream::connect(address).await.is_err());
+        let lines = logs.take();
+        assert_eq!(lines.last().unwrap()["message"], "stopped", "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_timeout_starts_when_the_shutdown_delay_ends() {
+        let logs = Logs::capture(Level::INFO);
+        let limits = Limits {
+            delay: SHORT * 3,
+            timeout: SHORT * 3,
+        };
+        let running = Running::start_with_limits(&logs.buffer, LONG, limits).await;
+        let address = running.address;
+        let mut idle = send_on_new_connection(address, "/").await;
+        let _never = send_on_new_connection(address, "/never").await;
+
+        let stopping = Instant::now();
+        running.signals.send(Terminate).unwrap();
+
+        // Idle connections stay open until the delay ends.
+        read_until_closed(&mut idle).await;
+        assert!(stopping.elapsed() >= limits.delay);
+        assert!(TcpStream::connect(address).await.is_err());
+        assert_eq!(running.wait_for_exit().await, ExitCode::FAILURE);
+        let elapsed = stopping.elapsed();
+        assert!(elapsed >= limits.delay + limits.timeout, "{elapsed:?}");
+        let lines = logs.take();
+        let timed_out = &lines[lines.len() - 2];
+        assert_eq!(timed_out["message"], "shutdown timed out", "{lines:?}");
+        assert_eq!(timed_out["connections"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_signal_during_the_shutdown_delay_stops_the_service_immediately() {
+        let logs = Logs::capture(Level::INFO);
+        let limits = Limits {
+            delay: LONG,
+            timeout: LONG,
+        };
+        let running = Running::start_with_limits(&logs.buffer, LONG, limits).await;
+        let _never = send_on_new_connection(running.address, "/never").await;
+        logs.take();
+        running.signals.send(Terminate).unwrap();
+        tokio::time::sleep(SHORT).await;
+        assert_eq!(logs.take_one()["message"], "shutting down");
+        // The port is still open.
+        drop(send_on_new_connection(running.address, "/").await);
+        assert_eq!(logs.take_one()["path"], "/");
+
+        let stopping = Instant::now();
+        running.signals.send(Interrupt).unwrap();
+
+        assert_eq!(running.wait_for_exit().await, ExitCode::FAILURE);
+        assert!(stopping.elapsed() < TOLERANCE, "{:?}", stopping.elapsed());
+        let lines = logs.take();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["message"], "shutdown interrupted");
+        assert_eq!(lines[0]["signal"], "SIGINT");
+        assert_eq!(lines[0]["connections"], 1);
+        assert_eq!(lines[1]["path"], "/never");
+        assert!(lines[1].get("status").is_none(), "{lines:?}");
+    }
+
     /// How late an exit can be, with time for scheduling. Less than any wait worth finding.
     const TOLERANCE: Duration = Duration::from_millis(40);
 
@@ -1594,13 +1847,17 @@ mod tests {
                 started.send(()).unwrap();
                 std::future::pending::<()>().await
             };
-            let router = with_middleware(LONG, LARGE, Router::new().route("/never", get(wait)));
+            let routes = Router::new().route("/never", get(wait));
+            let router = |stopping| with_middleware(LONG, LARGE, stopping, routes);
             let running = Running::start(
                 &logs.buffer,
                 workers.handle().clone(),
                 router,
                 LONG,
-                timeout,
+                Limits {
+                    delay: Duration::ZERO,
+                    timeout,
+                },
             )
             .await;
             let mut clients = Vec::new();
@@ -1645,13 +1902,17 @@ mod tests {
                 started.send(()).unwrap();
                 std::thread::sleep(LONG);
             };
-            let router = with_middleware(LONG, LARGE, Router::new().route("/block", get(block)));
+            let routes = Router::new().route("/block", get(block));
+            let router = |stopping| with_middleware(LONG, LARGE, stopping, routes);
             let running = Running::start(
                 &logs.buffer,
                 workers.handle().clone(),
                 router,
                 LONG,
-                timeout,
+                Limits {
+                    delay: Duration::ZERO,
+                    timeout,
+                },
             )
             .await;
             let address = running.address;

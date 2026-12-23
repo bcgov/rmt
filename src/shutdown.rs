@@ -1,4 +1,12 @@
-use std::{io, process::ExitCode, time::Duration};
+use std::{
+    io,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{
     net::TcpListener,
@@ -47,19 +55,45 @@ impl Signals {
     }
 }
 
+/// Whether the service has been told to stop. Clones share the answer.
+#[derive(Clone, Default)]
+pub struct Stopping(Arc<AtomicBool>);
+
+impl Stopping {
+    pub fn start(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn has_started(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// How long each step of a shutdown can take. See `GLOSSARY.md`.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub delay: Duration,
+    /// Starts when the delay ends.
+    pub timeout: Duration,
+}
+
 /// How long the process can stay after the shutdown timeout or a second signal, to log the last
 /// lines. Fixed, however many requests are being cut off.
 const CLEANUP_LIMIT: Duration = Duration::from_millis(20);
 
-/// Serves connections from `listener` until a signal arrives, then stops. Returns the exit code of
-/// the service: a failure if requests may have been cut off, by the timeout or by a second signal.
+/// Serves connections from `listener` until a signal arrives, then for the shutdown delay, and
+/// stops. Returns the exit code of the service: a failure if requests may have been cut off, by the
+/// timeout or by a second signal.
+///
+/// Starts `stopping`, which the router of `server` must share, when the signal arrives.
 ///
 /// Run it on a runtime that no handler uses, on a thread whose log lines go through `logs`.
 /// Otherwise blocking code or a stalled stdout can delay it.
 pub async fn serve_until_stopped(
     server: Server,
     mut listener: TcpListener,
-    timeout: Duration,
+    stopping: Stopping,
+    limits: Limits,
     logs: BackgroundWriter,
     mut next_signal: impl AsyncFnMut() -> StopSignal,
 ) -> ExitCode {
@@ -68,34 +102,57 @@ pub async fn serve_until_stopped(
         signal = next_signal() => signal,
         never = server.accept(&mut listener) => never,
     };
+    stopping.start();
     tracing::info!(signal = signal.name(), "shutting down");
+
+    // Without a delay, not even one more connection is accepted.
+    let second_signal = if limits.delay.is_zero() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            signal = next_signal() => Some(signal),
+            () = tokio::time::sleep(limits.delay) => None,
+            never = server.accept(&mut listener) => never,
+        }
+    };
     drop(listener);
+    if let Some(signal) = second_signal {
+        return interrupt(signal, &server, &logs).await;
+    }
     server.finish();
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + limits.timeout;
     tokio::select! {
         biased;
         () = server.closed() => {
             tracing::info!("stopped");
-            return tokio::select! {
+            tokio::select! {
                 biased;
                 // An error means that stdout is blocked. The process exits anyway.
                 _ = tokio::time::timeout_at(deadline + CLEANUP_LIMIT, logs.flush()) => {
                     ExitCode::SUCCESS
                 }
                 _ = next_signal() => ExitCode::FAILURE,
-            };
+            }
         }
-        signal = next_signal() => {
-            let connections = server.connections();
-            tracing::warn!(signal = signal.name(), connections, "shutdown interrupted");
-        }
+        signal = next_signal() => interrupt(signal, &server, &logs).await,
         () = tokio::time::sleep_until(deadline) => {
             let connections = server.connections();
             tracing::warn!(connections, "shutdown timed out");
+            cut_off(&server, &logs).await
         }
     }
+}
 
+/// Stops the service immediately, because of a second signal.
+async fn interrupt(signal: StopSignal, server: &Server, logs: &BackgroundWriter) -> ExitCode {
+    let connections = server.connections();
+    tracing::warn!(signal = signal.name(), connections, "shutdown interrupted");
+    cut_off(server, logs).await
+}
+
+async fn cut_off(server: &Server, logs: &BackgroundWriter) -> ExitCode {
     let cleanup_deadline = Instant::now() + CLEANUP_LIMIT;
     server.cut_off();
     let cleanup = async {

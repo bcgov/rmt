@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first five milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), and a [minimal security baseline](#security-baseline). Later milestones are listed in the [roadmap](#roadmap).
+The first six milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), and a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown). Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -103,6 +103,7 @@ The service reads its settings from environment variables once, at startup. It s
 | `HTTP_PORT` | A whole number from 1 to 65535 | `8080` |
 | `HTTP_REQUEST_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [timeouts](#timeouts). | `10000` |
 | `HTTP_REQUEST_BODY_LIMIT_BYTES` | A whole number from 1 to 1073741824 (1 GiB), in bytes. See [request body limit](#request-body-limit). | `1048576` (1 MiB) |
+| `HTTP_SHUTDOWN_DELAY_MS` | A whole number from 0 to 3600000, in milliseconds. See [choosing the shutdown delay](#choosing-the-shutdown-delay). | `0` |
 | `HTTP_SHUTDOWN_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [graceful shutdown](#graceful-shutdown). | `20000` |
 | `LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`, in lower case | `info` |
 
@@ -142,14 +143,14 @@ Two endpoints answer the two questions that a platform asks about an instance:
 | `GET /livez` | [Liveness](GLOSSARY.md): can the process still answer requests? | Restart the instance |
 | `GET /readyz` | [Readiness](GLOSSARY.md): should this instance receive new traffic now? | Send traffic to other instances |
 
-Both return 200 with content type `application/json` and this body:
+On success, both return 200 with content type `application/json` and this body:
 
 ```json
 {"status":"ok"}
 ```
 
 - **Never check a dependency in `/livez`.** An outage of that dependency would then restart every instance, which does not fix it and makes recovery slower.
-- `/readyz` always succeeds for now. Dependency checks arrive with the PostgreSQL [milestone](#roadmap), whose first real check will show what a way to register them needs.
+- `/readyz` fails only during the [shutdown delay](#graceful-shutdown), with a 503 [error response](#error-responses) whose `detail` is `the service is shutting down`. `/livez` still succeeds then. Dependency checks arrive with the PostgreSQL [milestone](#roadmap), whose first real check will show what a way to register them needs.
 - There is no combined `/health`, because it would not say whether to restart the instance or send traffic elsewhere.
 - There is no startup endpoint, because the port opens only when the service is ready.
 - Both use `HTTP_PORT`, because a separate port could answer while the main one is stuck. They reveal nothing sensitive, but a proxy can block the paths.
@@ -184,13 +185,16 @@ Set the idle timeout of a reverse proxy to less than 30 seconds. Otherwise the p
 
 On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish before it exits:
 
-1. It logs `shutting down` and closes the port, so new connections are refused.
-2. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
-3. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
+1. It logs `shutting down`. For `HTTP_SHUTDOWN_DELAY_MS`, the [shutdown delay](GLOSSARY.md), it still accepts connections and serves requests, but `/readyz` returns 503, and every response has `Connection: close` and closes its connection. The delay is 0 by default, which skips this step.
+2. It closes the port, so new connections are refused.
+3. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
+4. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
+
+The longest shutdown is therefore the delay plus the timeout.
 
 A new connection whose client has sent only part of its first request's headers counts as running, until the [header timeout](#header-timeout) closes it. It has no request line if it is cut off.
 
-A second signal of either kind stops the service immediately.
+A second signal of either kind stops the service immediately, also during the delay.
 
 | How it ends | Log line | Exit code |
 |---|---|---|
@@ -211,9 +215,16 @@ If nobody reads stdout, for example because a log collector has stalled, the las
 
 After the timeout or a second signal, the process stays for at most 20 milliseconds, so that the requests that it cut off can log their lines. It usually needs far less. Lines are lost only if blocking code is running, requests are slow to cancel, or stdout has stalled.
 
+### Choosing the shutdown delay
+
+Set a delay when a load balancer, reverse proxy or Kubernetes Service sends traffic to the instance. They take a moment to notice that an instance is stopping, and until then a closed port fails the requests they send to it. Leave it at 0 when nothing does, as in local development, so that the service stops at once.
+
+- **Make it longer than the load balancer needs to stop sending traffic.** If it polls `/readyz`, that is about the check's interval multiplied by the failures it needs, plus its timeout. Kubernetes stops sending traffic to a pod that is being deleted without waiting for `/readyz`, but the change takes a few seconds to reach every node: 5 seconds is a common start.
+- **A small risk remains for connections that stay idle through the whole delay.** They get no response that could tell the client to close them, so they close when the delay ends. A client that sends a request at that same moment gets a connection error. A proxy whose idle timeout is shorter than the delay avoids this.
+
 ### Choosing the shutdown timeout
 
-- **Keep it below the time that the platform allows.** The platform then kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default of 20. Docker allows only 10: raise it with `docker stop --timeout` or `stop_grace_period` in Docker Compose, or lower the shutdown timeout.
+- **Keep the delay plus the timeout below the time that the platform allows.** After that time the platform kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default timeout of 20 and a delay of a few seconds. Docker allows only 10: raise it with `docker stop --timeout` or `stop_grace_period` in Docker Compose, or lower the shutdown timeout.
 - **Keep it above `HTTP_REQUEST_TIMEOUT_MS`**, so that every handler can finish or time out. A longer request timeout is allowed, but a slow request can then be cut off. The request timeout does not cover sending the response body, so a long download can be cut off with any values.
 
 ## Request body limit
@@ -268,7 +279,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 {"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}
 ```
 
-- The level is `ERROR` for a 5xx status, `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
+- The level is `ERROR` for a 5xx status, except the 503 from `/readyz` during the [shutdown delay](#graceful-shutdown), which is expected and logged at `INFO` with no `error`. It is `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
@@ -357,6 +368,7 @@ To fail a request, return `Error` from the handler:
 | `Error::MethodNotAllowed` | 405 | The router returns it for wrong methods |
 | `Error::BodyTooLarge` | 413 | The service returns it when a request passes the [body limit](#request-body-limit) |
 | `Error::Timeout` | 503 | The service returns it when the [request timeout](#request-timeout) expires |
+| `Error::ShuttingDown` | 503 | Only `/readyz` returns it, during a [shutdown](#graceful-shutdown). Has a `detail`. |
 | `Error::Internal` | 500 | Any unexpected error. `?` converts to it. |
 
 ```rust
@@ -419,7 +431,7 @@ Implement each milestone independently while preserving existing functionality.
   - Request body size limits
   - Secrets and sensitive data kept out of logs
 
-- [ ] **Service lifecycle**
+- [x] **Service lifecycle**
   - Health checks
   - Readiness and liveness endpoints
   - Graceful shutdown
