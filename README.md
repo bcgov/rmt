@@ -150,7 +150,7 @@ On success, both return 200 with content type `application/json` and this body:
 ```
 
 - **Never check a dependency in `/livez`.** An outage of that dependency would then restart every instance, which does not fix it and makes recovery slower.
-- `/readyz` fails only during the [shutdown delay](#graceful-shutdown), with a 503 [error response](#error-responses) whose `detail` is `the service is shutting down`. `/livez` still succeeds then. Dependency checks arrive with the PostgreSQL [milestone](#roadmap), whose first real check will show what a way to register them needs.
+- `/readyz` fails only during a [shutdown](#graceful-shutdown), with a 503 [error response](#error-responses) whose `detail` is `the service is shutting down`. `/livez` still succeeds then. Dependency checks arrive with the PostgreSQL [milestone](#roadmap), whose first real check will show what a way to register them needs.
 - There is no combined `/health`, because it would not say whether to restart the instance or send traffic elsewhere.
 - There is no startup endpoint, because the port opens only when the service is ready.
 - Both use `HTTP_PORT`, because a separate port could answer while the main one is stuck. They reveal nothing sensitive, but a proxy can block the paths.
@@ -185,7 +185,7 @@ Set the idle timeout of a reverse proxy to less than 30 seconds. Otherwise the p
 
 On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish before it exits:
 
-1. It logs `shutting down`. For `HTTP_SHUTDOWN_DELAY_MS`, the [shutdown delay](GLOSSARY.md), it still accepts connections and serves requests, but `/readyz` returns 503, and every response has `Connection: close` and closes its connection. The delay is 0 by default, which skips this step.
+1. It logs `shutting down`. For `HTTP_SHUTDOWN_DELAY_MS`, the [shutdown delay](GLOSSARY.md), it still accepts connections and serves requests, but `/readyz` returns 503, and every response has `Connection: close` and closes its connection. Only a response that switches protocols, such as to WebSockets, does not. The delay is 0 by default, which skips this step.
 2. It closes the port, so new connections are refused.
 3. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
 4. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
@@ -220,7 +220,7 @@ After the timeout or a second signal, the process stays for at most 20 milliseco
 Set a delay when a load balancer, reverse proxy or Kubernetes Service sends traffic to the instance. They take a moment to notice that an instance is stopping, and until then a closed port fails the requests they send to it. Leave it at 0 when nothing does, as in local development, so that the service stops at once.
 
 - **Make it longer than the load balancer needs to stop sending traffic.** If it polls `/readyz`, that is about the check's interval multiplied by the failures it needs, plus its timeout. Kubernetes stops sending traffic to a pod that is being deleted without waiting for `/readyz`, but the change takes a few seconds to reach every node: 5 seconds is a common start.
-- **A small risk remains for connections that stay idle through the whole delay.** They get no response that could tell the client to close them, so they close when the delay ends. A client that sends a request at that same moment gets a connection error. A proxy whose idle timeout is shorter than the delay avoids this.
+- **A small risk remains for connections that stay idle through the whole delay.** They get no response that could tell the client to close them, so they close when the delay ends. The same applies if the last response on a connection had already started when the signal arrived. A client that sends a request at that same moment gets a connection error. A proxy whose idle timeout is shorter than the delay avoids this.
 
 ### Choosing the shutdown timeout
 
@@ -279,7 +279,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 {"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}
 ```
 
-- The level is `ERROR` for a 5xx status, except the 503 from `/readyz` during the [shutdown delay](#graceful-shutdown), which is expected and logged at `INFO` with no `error`. It is `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
+- The level is `ERROR` for a 5xx status, except the 503 from `/readyz` during a [shutdown](#graceful-shutdown), which is expected and logged at `INFO` with no `error`. It is `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.

@@ -69,9 +69,9 @@ impl Stopping {
     }
 }
 
-/// How long each step of a shutdown can take. See `GLOSSARY.md`.
+/// The shutdown delay and the shutdown timeout. See `GLOSSARY.md`.
 #[derive(Clone, Copy)]
-pub struct Limits {
+pub struct ShutdownTimes {
     pub delay: Duration,
     /// Starts when the delay ends.
     pub timeout: Duration,
@@ -93,7 +93,7 @@ pub async fn serve_until_stopped(
     server: Server,
     mut listener: TcpListener,
     stopping: Stopping,
-    limits: Limits,
+    times: ShutdownTimes,
     logs: BackgroundWriter,
     mut next_signal: impl AsyncFnMut() -> StopSignal,
 ) -> ExitCode {
@@ -106,13 +106,13 @@ pub async fn serve_until_stopped(
     tracing::info!(signal = signal.name(), "shutting down");
 
     // Without a delay, not even one more connection is accepted.
-    let second_signal = if limits.delay.is_zero() {
+    let second_signal = if times.delay.is_zero() {
         None
     } else {
         tokio::select! {
             biased;
             signal = next_signal() => Some(signal),
-            () = tokio::time::sleep(limits.delay) => None,
+            () = tokio::time::sleep(times.delay) => None,
             never = server.accept(&mut listener) => never,
         }
     };
@@ -122,7 +122,7 @@ pub async fn serve_until_stopped(
     }
     server.finish();
 
-    let deadline = Instant::now() + limits.timeout;
+    let deadline = Instant::now() + times.timeout;
     tokio::select! {
         biased;
         () = server.closed() => {

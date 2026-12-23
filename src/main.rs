@@ -16,7 +16,7 @@ use std::{process::ExitCode, time::Duration};
 use axum::{
     Router,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -31,7 +31,7 @@ use config::Config;
 use error::Error;
 use logging::BackgroundWriter;
 use server::Server;
-use shutdown::{Limits, Signals, Stopping};
+use shutdown::{ShutdownTimes, Signals, Stopping};
 
 /// How long a client can take to send a request's headers. Also closes idle connections, so a
 /// proxy's idle timeout should be shorter.
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
 
     logging::init(config.log_level);
 
-    // Handlers run on `workers`. Signals and the shutdown timeout have a runtime of their own, on
+    // Handlers run on `workers`. Signals and the shutdown have a runtime of their own, on
     // this thread, because handlers that run blocking code can stop every worker.
     let workers = runtime(&mut Builder::new_multi_thread());
     let supervisor = runtime(&mut Builder::new_current_thread());
@@ -114,7 +114,7 @@ fn serve(config: Config, workers: &Handle, supervisor: &Runtime) -> ExitCode {
         server,
         listener,
         stopping,
-        Limits {
+        ShutdownTimes {
             delay: config.shutdown_delay,
             timeout: config.shutdown_timeout,
         },
@@ -153,7 +153,7 @@ fn with_middleware(
             limit_duration(request_timeout, request, next)
         }))
         .layer(middleware::from_fn(request_log::log_request))
-        .layer(middleware::map_response_with_state(
+        .layer(middleware::from_fn_with_state(
             stopping,
             close_connection_when_stopping,
         ))
@@ -162,12 +162,19 @@ fn with_middleware(
 /// Makes clients open a new connection for their next request, which can reach another instance.
 async fn close_connection_when_stopping(
     State(stopping): State<Stopping>,
-    mut response: Response,
+    request: Request,
+    next: Next,
 ) -> Response {
+    let version = request.version();
+    let mut response = next.run(request).await;
     // A response that switches protocols needs its own `Connection` header.
     if stopping.has_started() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let close = HeaderValue::from_static("close");
         response.headers_mut().insert(header::CONNECTION, close);
+        if version == Version::HTTP_10 {
+            // Otherwise Hyper adds `keep-alive` for a client that asked for it.
+            *response.version_mut() = version;
+        }
     }
     response
 }
@@ -230,7 +237,7 @@ mod tests {
         routes,
         server::Server,
         shutdown::{
-            Limits,
+            ShutdownTimes,
             StopSignal::{self, Interrupt, Terminate},
             Stopping, serve_until_stopped,
         },
@@ -1447,7 +1454,7 @@ mod tests {
             workers: Handle,
             router: impl FnOnce(Stopping) -> Router,
             header_timeout: Duration,
-            limits: Limits,
+            times: ShutdownTimes,
         ) -> Self {
             let stopping = Stopping::default();
             let router = router(stopping.clone());
@@ -1467,7 +1474,7 @@ mod tests {
                     server,
                     listener,
                     stopping,
-                    limits,
+                    times,
                     // Unused, because `logs` gets the lines directly.
                     BackgroundWriter::start(io::sink()),
                     async || match received.recv().await {
@@ -1491,20 +1498,20 @@ mod tests {
             header_timeout: Duration,
             shutdown_timeout: Duration,
         ) -> Self {
-            let limits = Limits {
+            let times = ShutdownTimes {
                 delay: Duration::ZERO,
                 timeout: shutdown_timeout,
             };
-            Self::start_with_limits(logs, header_timeout, limits).await
+            Self::start_with_times(logs, header_timeout, times).await
         }
 
-        async fn start_with_limits(
+        async fn start_with_times(
             logs: &Buffer,
             header_timeout: Duration,
-            limits: Limits,
+            times: ShutdownTimes,
         ) -> Self {
             let router = |stopping| router_with_test_routes_and_limits(LONG, LARGE, stopping);
-            Self::start(logs, Handle::current(), router, header_timeout, limits).await
+            Self::start(logs, Handle::current(), router, header_timeout, times).await
         }
 
         async fn wait_for_exit(self) -> ExitCode {
@@ -1705,11 +1712,11 @@ mod tests {
     #[tokio::test]
     async fn requests_are_served_during_the_shutdown_delay_and_then_close_their_connections() {
         let logs = Logs::capture(Level::INFO);
-        let limits = Limits {
+        let times = ShutdownTimes {
             delay: SHORT * 8,
             timeout: LONG,
         };
-        let running = Running::start_with_limits(&logs.buffer, LONG, limits).await;
+        let running = Running::start_with_times(&logs.buffer, LONG, times).await;
         let address = running.address;
         let mut idle = send_on_new_connection(address, "/").await;
         let mut waiting = send_on_new_connection(address, "/wait").await;
@@ -1728,7 +1735,7 @@ mod tests {
         let ready = read_until_closed(&mut ready).await;
         let reused = read_until_closed(&mut idle).await;
         let waited = read_until_closed(&mut waiting).await;
-        assert!(stopping.elapsed() < limits.delay, "the delay is over");
+        assert!(stopping.elapsed() < times.delay, "the delay is over");
 
         assert!(new.starts_with("HTTP/1.1 200 OK\r\n"), "{new}");
         assert!(new.contains("\r\nconnection: close\r\n"), "{new}");
@@ -1745,20 +1752,43 @@ mod tests {
         assert!(waited.ends_with("waited"), "{waited}");
 
         assert_eq!(running.wait_for_exit().await, ExitCode::SUCCESS);
-        assert!(stopping.elapsed() >= limits.delay);
+        assert!(stopping.elapsed() >= times.delay);
         assert!(TcpStream::connect(address).await.is_err());
         let lines = logs.take();
         assert_eq!(lines.last().unwrap()["message"], "stopped", "{lines:?}");
     }
 
+    /// By default Hyper adds `keep-alive` to a response for such a client.
+    #[tokio::test]
+    async fn an_http_1_0_client_is_not_told_to_keep_its_connection_during_the_shutdown_delay() {
+        let logs = Logs::capture(Level::INFO);
+        let times = ShutdownTimes {
+            delay: LONG,
+            timeout: LONG,
+        };
+        let running = Running::start_with_times(&logs.buffer, LONG, times).await;
+        running.signals.send(Terminate).unwrap();
+        tokio::time::sleep(SHORT).await;
+
+        let mut connection = TcpStream::connect(running.address).await.unwrap();
+        connection
+            .write_all(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+
+        let received = read_until_closed(&mut connection).await;
+        assert!(received.starts_with("HTTP/1.0 200 OK\r\n"), "{received}");
+        assert!(received.contains("\r\nconnection: close\r\n"), "{received}");
+    }
+
     #[tokio::test]
     async fn the_shutdown_timeout_starts_when_the_shutdown_delay_ends() {
         let logs = Logs::capture(Level::INFO);
-        let limits = Limits {
+        let times = ShutdownTimes {
             delay: SHORT * 3,
             timeout: SHORT * 3,
         };
-        let running = Running::start_with_limits(&logs.buffer, LONG, limits).await;
+        let running = Running::start_with_times(&logs.buffer, LONG, times).await;
         let address = running.address;
         let mut idle = send_on_new_connection(address, "/").await;
         let _never = send_on_new_connection(address, "/never").await;
@@ -1768,11 +1798,11 @@ mod tests {
 
         // Idle connections stay open until the delay ends.
         read_until_closed(&mut idle).await;
-        assert!(stopping.elapsed() >= limits.delay);
+        assert!(stopping.elapsed() >= times.delay);
         assert!(TcpStream::connect(address).await.is_err());
         assert_eq!(running.wait_for_exit().await, ExitCode::FAILURE);
         let elapsed = stopping.elapsed();
-        assert!(elapsed >= limits.delay + limits.timeout, "{elapsed:?}");
+        assert!(elapsed >= times.delay + times.timeout, "{elapsed:?}");
         let lines = logs.take();
         let timed_out = &lines[lines.len() - 2];
         assert_eq!(timed_out["message"], "shutdown timed out", "{lines:?}");
@@ -1782,11 +1812,11 @@ mod tests {
     #[tokio::test]
     async fn a_second_signal_during_the_shutdown_delay_stops_the_service_immediately() {
         let logs = Logs::capture(Level::INFO);
-        let limits = Limits {
+        let times = ShutdownTimes {
             delay: LONG,
             timeout: LONG,
         };
-        let running = Running::start_with_limits(&logs.buffer, LONG, limits).await;
+        let running = Running::start_with_times(&logs.buffer, LONG, times).await;
         let _never = send_on_new_connection(running.address, "/never").await;
         logs.take();
         running.signals.send(Terminate).unwrap();
@@ -1854,7 +1884,7 @@ mod tests {
                 workers.handle().clone(),
                 router,
                 LONG,
-                Limits {
+                ShutdownTimes {
                     delay: Duration::ZERO,
                     timeout,
                 },
@@ -1909,7 +1939,7 @@ mod tests {
                 workers.handle().clone(),
                 router,
                 LONG,
-                Limits {
+                ShutdownTimes {
                     delay: Duration::ZERO,
                     timeout,
                 },

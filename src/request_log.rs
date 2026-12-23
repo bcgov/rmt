@@ -45,7 +45,7 @@ pub async fn log_request(request: Request, next: Next) -> Response {
             .await
             .unwrap_or_else(|_| Error::from("the handler panicked").into_response());
         let error = error::write_body(&mut response, &request_id);
-        line.expected = matches!(error.as_deref(), Some(Error::ShuttingDown));
+        line.expected = error.as_ref().is_some_and(|error| error.is_expected());
         line.error = error.and_then(|error| error.logged_error());
         line.status = Some(response.status());
         line.quiet = response.extensions().get::<Quiet>().is_some();

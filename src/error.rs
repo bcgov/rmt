@@ -59,6 +59,11 @@ impl Error {
         response.extensions_mut().insert(Arc::new(self));
     }
 
+    /// Whether the error is part of normal operation, although its status is a 5xx.
+    pub fn is_expected(&self) -> bool {
+        matches!(self, Self::ShuttingDown)
+    }
+
     /// What to log about an error that is the service's fault: for an unexpected error, the full
     /// chain of causes, outermost first.
     pub fn logged_error(&self) -> Option<String> {
