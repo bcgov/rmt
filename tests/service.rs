@@ -499,6 +499,56 @@ fn a_second_signal_of_either_kind_stops_the_service_immediately() {
     }
 }
 
+#[test]
+fn the_shutdown_delay_is_read_from_its_variable_and_keeps_the_port_open() {
+    let (address, mut running) = start(&[("HTTP_SHUTDOWN_DELAY_MS", "1000")]);
+
+    let started = Instant::now();
+    running.signal("TERM");
+    running.wait_for_line("shutting down");
+    let greeting = send(address, GET_ROOT).unwrap();
+    let ready = send(address, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+
+    assert!(greeting.starts_with("HTTP/1.1 200 "), "{greeting}");
+    assert!(ready.starts_with("HTTP/1.1 503 "), "{ready}");
+    let (code, lines) = running.wait_for_exit();
+    assert!(started.elapsed() >= Duration::from_millis(1000));
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(
+        messages(&lines),
+        [
+            "listening",
+            "shutting down",
+            "request",
+            "request",
+            "stopped"
+        ]
+    );
+    assert_eq!(lines[3]["status"], 503);
+    assert_eq!(lines[3]["level"], "INFO");
+}
+
+#[test]
+fn a_second_signal_during_the_shutdown_delay_stops_the_service_immediately() {
+    for (name, signal) in [("TERM", "SIGTERM"), ("INT", "SIGINT")] {
+        let (_, mut running) = start(&[("HTTP_SHUTDOWN_DELAY_MS", "60000")]);
+        running.signal("TERM");
+        running.wait_for_line("shutting down");
+
+        running.signal(name);
+
+        let (code, lines) = running.wait_for_exit();
+        assert_eq!(code, Some(1), "{lines:?}");
+        assert_eq!(
+            messages(&lines),
+            ["listening", "shutting down", "shutdown interrupted"]
+        );
+        assert_eq!(lines[2]["level"], "WARN");
+        assert_eq!(lines[2]["signal"], signal);
+        assert_eq!(lines[2]["connections"], 0);
+    }
+}
+
 /// Sends requests until the service cannot log one, because the pipe is full.
 fn fill_stdout(address: SocketAddr) {
     let path = "x".repeat(8 * 1024);

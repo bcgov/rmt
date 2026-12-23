@@ -21,6 +21,9 @@ pub enum Error {
     BodyTooLarge,
     /// The request took longer than the request timeout.
     Timeout,
+    /// The service has been told to stop. Only for `/readyz`, because other requests are still
+    /// served. Expected, so its request line is not an `ERROR`.
+    ShuttingDown,
     /// Any unexpected error. The client never sees the cause, which goes to the request line.
     Internal(BoxError),
 }
@@ -31,8 +34,17 @@ impl Error {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Timeout => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Timeout | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// An explanation for the client.
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::NotFound { detail } => detail.as_deref(),
+            Self::ShuttingDown => Some("the service is shutting down"),
+            _ => None,
         }
     }
 
@@ -47,11 +59,19 @@ impl Error {
         response.extensions_mut().insert(Arc::new(self));
     }
 
+    /// Whether the error is part of normal operation, although its status is a 5xx.
+    pub fn is_expected(&self) -> bool {
+        matches!(self, Self::ShuttingDown)
+    }
+
     /// What to log about an error that is the service's fault: for an unexpected error, the full
     /// chain of causes, outermost first.
     pub fn logged_error(&self) -> Option<String> {
         let error = match self {
-            Self::NotFound { .. } | Self::MethodNotAllowed | Self::BodyTooLarge => return None,
+            Self::NotFound { .. }
+            | Self::MethodNotAllowed
+            | Self::BodyTooLarge
+            | Self::ShuttingDown => return None,
             Self::Timeout => return Some("the request timed out".to_owned()),
             Self::Internal(error) => error,
         };
@@ -105,11 +125,8 @@ pub fn write_body(response: &mut Response, request_id: &str) -> Option<Arc<Error
         "status": status.as_u16(),
         "request_id": request_id,
     });
-    if let Some(Error::NotFound {
-        detail: Some(detail),
-    }) = error.as_deref()
-    {
-        body["detail"] = detail.as_str().into();
+    if let Some(detail) = error.as_deref().and_then(Error::detail) {
+        body["detail"] = detail.into();
     }
     *response.body_mut() = Body::from(body.to_string());
     let headers = response.headers_mut();

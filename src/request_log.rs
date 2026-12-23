@@ -44,8 +44,9 @@ pub async fn log_request(request: Request, next: Next) -> Response {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Error::from("the handler panicked").into_response());
-        line.error =
-            error::write_body(&mut response, &request_id).and_then(|error| error.logged_error());
+        let error = error::write_body(&mut response, &request_id);
+        line.expected = error.as_ref().is_some_and(|error| error.is_expected());
+        line.error = error.and_then(|error| error.logged_error());
         line.status = Some(response.status());
         line.quiet = response.extensions().get::<Quiet>().is_some();
         response
@@ -91,6 +92,8 @@ struct RequestLine {
     status: Option<StatusCode>,
     /// Whether the response has [`Quiet`].
     quiet: bool,
+    /// Whether a 5xx status is part of normal operation.
+    expected: bool,
     /// What went wrong, if it is the fault of the service.
     error: Option<String>,
 }
@@ -104,6 +107,7 @@ impl RequestLine {
             started: Instant::now(),
             status: None,
             quiet: false,
+            expected: false,
             error: None,
         }
     }
@@ -121,7 +125,7 @@ impl Drop for RequestLine {
         let status = self.status.map(|status| status.as_u16());
         match status {
             None => tracing::warn!(%method, path, duration_ms, "request"),
-            Some(500..=599) => {
+            Some(500..=599) if !self.expected => {
                 tracing::error!(%method, path, status, duration_ms, error, "request")
             }
             Some(..=399) if self.quiet => {

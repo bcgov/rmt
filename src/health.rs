@@ -3,19 +3,23 @@
 
 use axum::{
     Extension,
+    extract::State,
     http::header,
     response::{IntoResponse, Response},
 };
 
-use crate::request_log::Quiet;
+use crate::{error::Error, request_log::Quiet, shutdown::Stopping};
 
 /// Liveness. Never check a dependency here: its outage would restart every instance.
 pub async fn livez() -> Response {
     ok()
 }
 
-/// Readiness.
-pub async fn readyz() -> Response {
+/// Readiness. Fails once the service has been told to stop.
+pub async fn readyz(State(stopping): State<Stopping>) -> Response {
+    if stopping.has_started() {
+        return Error::ShuttingDown.into_response();
+    }
     ok()
 }
 

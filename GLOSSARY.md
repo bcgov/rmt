@@ -32,6 +32,10 @@ _Avoid_: Health, availability
 Stopping a service so that requests it has already received can still finish.
 _Avoid_: Draining, clean exit
 
+**Shutdown delay**:
+How long a service that has been told to stop keeps accepting requests while reporting that it is not ready, so that traffic can move elsewhere first.
+_Avoid_: Grace period, which platforms use for the whole time they allow for stopping
+
 **Shutdown timeout**:
 The longest a service waits for received requests to finish once it has stopped accepting new ones.
 _Avoid_: Grace period, request timeout

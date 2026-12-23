@@ -11,6 +11,7 @@ const HTTP_HOST: &str = "HTTP_HOST";
 const HTTP_PORT: &str = "HTTP_PORT";
 const HTTP_REQUEST_TIMEOUT_MS: &str = "HTTP_REQUEST_TIMEOUT_MS";
 const HTTP_REQUEST_BODY_LIMIT_BYTES: &str = "HTTP_REQUEST_BODY_LIMIT_BYTES";
+const HTTP_SHUTDOWN_DELAY_MS: &str = "HTTP_SHUTDOWN_DELAY_MS";
 const HTTP_SHUTDOWN_TIMEOUT_MS: &str = "HTTP_SHUTDOWN_TIMEOUT_MS";
 const LOG_LEVEL: &str = "LOG_LEVEL";
 
@@ -22,6 +23,8 @@ pub struct Config {
     pub request_timeout: Duration,
     /// In bytes. See "Request body limit" in `GLOSSARY.md`.
     pub request_body_limit: usize,
+    /// See "Shutdown delay" in `GLOSSARY.md`.
+    pub shutdown_delay: Duration,
     /// See "Shutdown timeout" in `GLOSSARY.md`.
     pub shutdown_timeout: Duration,
     pub log_level: Level,
@@ -33,6 +36,7 @@ impl Default for Config {
             http_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
             request_timeout: Duration::from_secs(10),
             request_body_limit: 1024 * 1024,
+            shutdown_delay: Duration::ZERO,
             shutdown_timeout: Duration::from_secs(20),
             log_level: Level::INFO,
         }
@@ -72,6 +76,13 @@ impl Config {
             "must be a whole number from 1 to 1073741824",
             parse_request_body_limit,
         );
+        let shutdown_delay = read(
+            HTTP_SHUTDOWN_DELAY_MS,
+            lookup(HTTP_SHUTDOWN_DELAY_MS),
+            default.shutdown_delay,
+            "must be a whole number from 0 to 3600000",
+            parse_shutdown_delay,
+        );
         let shutdown_timeout = read(
             HTTP_SHUTDOWN_TIMEOUT_MS,
             lookup(HTTP_SHUTDOWN_TIMEOUT_MS),
@@ -92,6 +103,7 @@ impl Config {
             port,
             request_timeout,
             request_body_limit,
+            shutdown_delay,
             shutdown_timeout,
             log_level,
         ) {
@@ -100,28 +112,37 @@ impl Config {
                 Ok(port),
                 Ok(request_timeout),
                 Ok(request_body_limit),
+                Ok(shutdown_delay),
                 Ok(shutdown_timeout),
                 Ok(log_level),
             ) => Ok(Self {
                 http_address: SocketAddr::new(host, port),
                 request_timeout,
                 request_body_limit,
+                shutdown_delay,
                 shutdown_timeout,
                 log_level,
             }),
-            (host, port, request_timeout, request_body_limit, shutdown_timeout, log_level) => {
-                Err([
-                    host.err(),
-                    port.err(),
-                    request_timeout.err(),
-                    request_body_limit.err(),
-                    shutdown_timeout.err(),
-                    log_level.err(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect())
-            }
+            (
+                host,
+                port,
+                request_timeout,
+                request_body_limit,
+                shutdown_delay,
+                shutdown_timeout,
+                log_level,
+            ) => Err([
+                host.err(),
+                port.err(),
+                request_timeout.err(),
+                request_body_limit.err(),
+                shutdown_delay.err(),
+                shutdown_timeout.err(),
+                log_level.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()),
         }
     }
 }
@@ -153,6 +174,10 @@ fn parse_port(value: &str) -> Option<u16> {
 
 fn parse_timeout(value: &str) -> Option<Duration> {
     parse_whole_number(value, 1..=3_600_000).map(Duration::from_millis)
+}
+
+fn parse_shutdown_delay(value: &str) -> Option<Duration> {
+    parse_whole_number(value, 0..=3_600_000).map(Duration::from_millis)
 }
 
 fn parse_request_body_limit(value: &str) -> Option<usize> {
@@ -201,6 +226,8 @@ mod tests {
     const TIMEOUT_ERROR: &str = "HTTP_REQUEST_TIMEOUT_MS: must be a whole number from 1 to 3600000";
     const BODY_LIMIT_ERROR: &str =
         "HTTP_REQUEST_BODY_LIMIT_BYTES: must be a whole number from 1 to 1073741824";
+    const SHUTDOWN_DELAY_ERROR: &str =
+        "HTTP_SHUTDOWN_DELAY_MS: must be a whole number from 0 to 3600000";
     const SHUTDOWN_TIMEOUT_ERROR: &str =
         "HTTP_SHUTDOWN_TIMEOUT_MS: must be a whole number from 1 to 3600000";
     const LEVEL_ERROR: &str = "LOG_LEVEL: must be error, warn, info, debug or trace";
@@ -340,6 +367,42 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_delay_defaults_to_zero_and_accepts_its_limits() {
+        let delay = |variables: &[(&str, &str)]| load(variables).unwrap().shutdown_delay;
+
+        assert_eq!(delay(&[]), Duration::ZERO);
+        for (value, expected) in [
+            ("0", Duration::ZERO),
+            ("1", Duration::from_millis(1)),
+            ("3600000", Duration::from_secs(60 * 60)),
+        ] {
+            assert_eq!(delay(&[("HTTP_SHUTDOWN_DELAY_MS", value)]), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_shutdown_delays_are_rejected() {
+        for value in [
+            "",
+            "3600001",
+            "99999999999999999999",
+            "-1",
+            "-0",
+            "+80",
+            "80.0",
+            "5s",
+            " 80",
+            "80 ",
+        ] {
+            assert_eq!(
+                load(&[("HTTP_SHUTDOWN_DELAY_MS", value)]),
+                Err(vec![SHUTDOWN_DELAY_ERROR.to_owned()]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn shutdown_timeout_defaults_to_twenty_seconds_and_accepts_its_limits() {
         let timeout = |variables: &[(&str, &str)]| load(variables).unwrap().shutdown_timeout;
 
@@ -413,6 +476,7 @@ mod tests {
                 PORT_ERROR,
                 TIMEOUT_ERROR,
                 BODY_LIMIT_ERROR,
+                SHUTDOWN_DELAY_ERROR,
                 SHUTDOWN_TIMEOUT_ERROR,
                 LEVEL_ERROR
             ]
@@ -427,6 +491,7 @@ mod tests {
                 ("HTTP_PORT", "http"),
                 ("HTTP_REQUEST_TIMEOUT_MS", "10s"),
                 ("HTTP_REQUEST_BODY_LIMIT_BYTES", "1MB"),
+                ("HTTP_SHUTDOWN_DELAY_MS", "5s"),
                 ("HTTP_SHUTDOWN_TIMEOUT_MS", "20s"),
                 ("LOG_LEVEL", "INFO"),
             ]),
@@ -435,6 +500,7 @@ mod tests {
                 PORT_ERROR,
                 TIMEOUT_ERROR,
                 BODY_LIMIT_ERROR,
+                SHUTDOWN_DELAY_ERROR,
                 SHUTDOWN_TIMEOUT_ERROR,
                 LEVEL_ERROR
             ]
