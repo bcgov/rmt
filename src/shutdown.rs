@@ -47,9 +47,9 @@ impl Signals {
     }
 }
 
-/// How long to wait for something that should happen at once, before treating it as blocked: a
-/// connection that closes when it is cut off, or the last log lines.
-const BLOCKED_AFTER: Duration = Duration::from_millis(10);
+/// How long the process can stay after the shutdown timeout or a second signal, to log the last
+/// lines. Fixed, however many requests are being cut off.
+const CLEANUP_LIMIT: Duration = Duration::from_millis(20);
 
 /// Serves connections from `listener` until a signal arrives, then stops. Returns the exit code of
 /// the service: a failure if requests may have been cut off, by the timeout or by a second signal.
@@ -80,7 +80,7 @@ pub async fn serve_until_stopped(
             return tokio::select! {
                 biased;
                 // An error means that stdout is blocked. The process exits anyway.
-                _ = tokio::time::timeout_at(deadline + BLOCKED_AFTER, logs.flush()) => {
+                _ = tokio::time::timeout_at(deadline + CLEANUP_LIMIT, logs.flush()) => {
                     ExitCode::SUCCESS
                 }
                 _ = next_signal() => ExitCode::FAILURE,
@@ -96,16 +96,14 @@ pub async fn serve_until_stopped(
         }
     }
 
+    let cleanup_deadline = Instant::now() + CLEANUP_LIMIT;
     server.cut_off();
-    // Lets each request that was cut off log its line. Those that do not close are running
-    // blocking code.
-    loop {
-        let before = server.connections();
-        let closed = tokio::time::timeout(BLOCKED_AFTER, server.closed()).await;
-        if closed.is_ok() || server.connections() == before {
-            break;
-        }
-    }
-    let _ = tokio::time::timeout(BLOCKED_AFTER, logs.flush()).await;
+    let cleanup = async {
+        // Each request that was cut off logs its line before its connection closes.
+        server.closed().await;
+        logs.flush().await;
+    };
+    // An error means that something is slow or blocked. The process exits anyway.
+    let _ = tokio::time::timeout_at(cleanup_deadline, cleanup).await;
     ExitCode::FAILURE
 }

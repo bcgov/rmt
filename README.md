@@ -209,7 +209,7 @@ Blocking code in a handler cannot be interrupted, but it does not delay the exit
 
 If nobody reads stdout, for example because a log collector has stalled, the last lines are lost, but the process still exits.
 
-After the timeout or a second signal, the process waits only for the requests that it cut off to log their lines. It gives up after 10 milliseconds without progress, which happens only if blocking code is running or stdout has stalled.
+After the timeout or a second signal, the process stays for at most 20 milliseconds, so that the requests that it cut off can log their lines. It usually needs far less. Lines are lost only if blocking code is running, requests are slow to cancel, or stdout has stalled.
 
 ### Choosing the shutdown timeout
 
@@ -262,7 +262,7 @@ After either startup error the service exits with code 1 and prints nothing on s
 
 ### Request lines
 
-Every request logs exactly one line, including those for unknown paths and wrong methods. The only exception is a request whose blocking code is still running when a [shutdown](#graceful-shutdown) ends the process:
+Every request logs exactly one line, including those for unknown paths and wrong methods. The only exception is a request that a [shutdown](#graceful-shutdown) cuts off but cannot cancel before the process exits:
 
 ```json
 {"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}

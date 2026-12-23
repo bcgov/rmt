@@ -177,7 +177,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        runtime::{Builder, Handle},
+        runtime::{Builder, Handle, Runtime},
         sync::{
             mpsc::{UnboundedSender, unbounded_channel},
             oneshot,
@@ -1558,25 +1558,88 @@ mod tests {
         }
     }
 
+    /// How late an exit can be, with time for scheduling. Less than any wait worth finding.
+    const TOLERANCE: Duration = Duration::from_millis(40);
+
+    /// A runtime with one worker thread, whose log lines go to `logs`.
+    fn one_worker(logs: &Buffer) -> Runtime {
+        let logs = logs.clone();
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .on_thread_start(move || {
+                let subscriber = logs.subscriber(Level::INFO);
+                // Applies until the thread ends.
+                std::mem::forget(tracing::subscriber::set_default(subscriber));
+            })
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn requests_that_are_slow_to_cancel_do_not_add_up_to_a_late_exit() {
+        struct SlowToDrop;
+        impl Drop for SlowToDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let logs = Logs::capture(Level::INFO);
+
+        for (timeout, second_signal) in [(SHORT * 2, false), (LONG, true)] {
+            let workers = one_worker(&logs.buffer);
+            let (started, mut has_started) = unbounded_channel();
+            let wait = move || async move {
+                let _slow = SlowToDrop;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await
+            };
+            let router = with_middleware(LONG, LARGE, Router::new().route("/never", get(wait)));
+            let running = Running::start(
+                &logs.buffer,
+                workers.handle().clone(),
+                router,
+                LONG,
+                timeout,
+            )
+            .await;
+            let mut clients = Vec::new();
+            for _ in 0..40 {
+                let mut client = TcpStream::connect(running.address).await.unwrap();
+                client
+                    .write_all(b"GET /never HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                has_started.recv().await.unwrap();
+                clients.push(client);
+            }
+
+            let mut stopping = Instant::now();
+            running.signals.send(Terminate).unwrap();
+            let mut limit = timeout;
+            if second_signal {
+                tokio::time::sleep(SHORT).await;
+                stopping = Instant::now();
+                limit = Duration::ZERO;
+                running.signals.send(Interrupt).unwrap();
+            }
+            let code = running.wait_for_exit().await;
+            let elapsed = stopping.elapsed();
+            workers.shutdown_background();
+
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(elapsed >= limit, "{elapsed:?} for {limit:?}");
+            assert!(elapsed < limit + TOLERANCE, "{elapsed:?} for {limit:?}");
+        }
+    }
+
     /// Its connections run on one worker thread, which blocking code occupies.
     #[tokio::test]
     async fn blocking_code_on_every_worker_does_not_delay_a_shutdown() {
-        /// For scheduling. Less than any wait that is worth finding.
-        const TOLERANCE: Duration = Duration::from_millis(40);
         let logs = Logs::capture(Level::INFO);
 
         for (timeout, second_signal) in [(SHORT * 6, false), (LONG, true)] {
-            let buffer = logs.buffer.clone();
-            let workers = Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .on_thread_start(move || {
-                    let subscriber = buffer.subscriber(Level::INFO);
-                    // Applies until the thread ends.
-                    std::mem::forget(tracing::subscriber::set_default(subscriber));
-                })
-                .build()
-                .unwrap();
+            let workers = one_worker(&logs.buffer);
             let (started, mut has_started) = unbounded_channel();
             let block = move || async move {
                 started.send(()).unwrap();
