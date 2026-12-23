@@ -4,6 +4,10 @@ on:
   pull_request:
     branches:
       - main
+  # A merge can differ from what its pull request tested, if main has moved on since.
+  push:
+    branches:
+      - main
 
 env:
   RUSTUP_VERSION: 1.29.4
