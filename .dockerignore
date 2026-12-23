@@ -1,0 +1,7 @@
+# Only what the build needs, so that .env, Git data and local build output stay out of it.
+# Add anything else that the program is compiled from, such as build.rs.
+*
+!Cargo.lock
+!Cargo.toml
+!rust-toolchain.toml
+!src
