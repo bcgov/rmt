@@ -257,6 +257,15 @@ The service logs to stdout, from the moment it starts, as one flat JSON object p
 | `service` | The Cargo package name |
 | `target` | The module that wrote the line |
 
+If [telemetry](#telemetry) is on, every line written during a request, except a [health check](#health-checks), also has these:
+
+| Field | Value |
+|---|---|
+| `trace_id` | The [trace ID](GLOSSARY.md), 32 lower-case hex digits |
+| `span_id` | The ID of the request's [server span](#traces), 16 lower-case hex digits. A line written inside a span of your own has it too, not that span's. |
+
+A request whose caller says that it is [not sampled](#trace-context) has them too, because another service may have logged the same trace ID. No span with its `span_id` is exported.
+
 A line can have more fields, also top-level and in `snake_case`:
 
 | Event | Level | `message` | Extra fields |
@@ -305,7 +314,7 @@ An absent, invalid or repeated correlation ID is replaced by a generated one. A 
 
 A task started with `tokio::spawn` does not inherit the IDs. Add `.instrument(tracing::Span::current())` to its future to keep them.
 
-Do not use `request_id`, `correlation_id` or any field in the [first table](#logging) as a field name in a log call: the line would have the same key twice.
+Do not use `request_id`, `correlation_id`, `trace_id`, `span_id` or any field in the [first table](#logging) as a field name in a log call: the line would have the same key twice.
 
 ### Panics
 
@@ -321,7 +330,7 @@ Every panic logs one `ERROR` line, with the panic message in `error` and its sou
 
 ### Secrets in logs
 
-The service never logs a request's query string, headers or body, at any `LOG_LEVEL`. The one exception is a valid [correlation ID](#request-and-correlation-ids). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
+The service never logs a request's query string, headers or body, at any `LOG_LEVEL`. The exceptions are a valid [correlation ID](#request-and-correlation-ids) and the trace ID of a valid [`traceparent`](#trace-context). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
 
 **Never put a secret, or request data that may hold one, in any of these places:**
 
@@ -375,7 +384,7 @@ Every export names the service that sent it:
 
 ### Traces
 
-Every request has one server span, except [health checks](#health-checks). It is named by the method and the route's pattern, such as `GET /orders/{id}`, or only by the method if no route matches. Like `duration_ms` in the [request line](#request-lines), it ends when the response is ready to send.
+Every request has one server span, except [health checks](#health-checks) and requests that the caller marks as [not sampled](#trace-context). It is named by the method and the route's pattern, such as `GET /orders/{id}`, or only by the method if no route matches. Like `duration_ms` in the [request line](#request-lines), it ends when the response is ready to send.
 
 | Attribute | Value |
 |---|---|
@@ -404,9 +413,22 @@ let order = load_order(id).instrument(span).await?;
 
 - Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. Do not name a less severe span as the `parent:` of one: it would start a trace of its own.
 - Log lines are not copied into the trace.
-- Every request starts a new trace. A `traceparent` header from the caller is ignored for now.
-- A span never has the query string, a header other than a valid correlation ID, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
+- A span never has the query string, a header other than a valid correlation ID and the [trace context](#trace-context), the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
 - A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace.
+
+#### Trace context
+
+A request with a valid `traceparent` header, as [W3C Trace Context](https://www.w3.org/TR/trace-context/) defines it, continues its caller's trace: its span has the caller's trace ID, and the caller's span as its parent.
+
+| Request | What happens |
+|---|---|
+| No `traceparent`, an invalid one or more than one | It starts a new trace. The request does not fail, and nothing is logged about the header. |
+| Its `traceparent` says that the caller is not sampled | No span is exported, including your own. It is still in the [metrics](#metrics), and its [log lines](#logging) have the IDs. |
+
+- `tracestate` is sent to the collector with the span, and is never logged. It is dropped if it is over 1024 bytes, and only its first 32 members are kept.
+- `baggage` is ignored.
+- Any client can send these headers, and so choose a trace ID or keep its request out of the traces. Remove them at a proxy if your clients are not trusted.
+- The service does not add them to responses, or to requests that it sends.
 
 ### Metrics
 
@@ -420,7 +442,7 @@ There is one metric, OpenTelemetry's standard histogram `http.server.request.dur
 | `url.scheme` | Always `http` |
 | `error.type` | The same as in [traces](#traces): absent for a status below 500 |
 
-- Every request is measured, except [health checks](#health-checks).
+- Every request is measured, except [health checks](#health-checks), also if it is not sampled.
 - A duration ends when the response is ready to send, like `duration_ms` in the [request line](#request-lines).
 - There are no other labels. The real path, the IDs and anything else that differs between requests would add a time series for each value.
 
@@ -430,7 +452,7 @@ There is one metric, OpenTelemetry's standard histogram `http.server.request.dur
 |---|---|
 | `https://`, credentials or other headers for the collector | A collector next to the service can add them. TLS normally brings in a crate that compiles C. |
 | A `/metrics` endpoint | It would need a second port or be open to every client, and traces would still need OTLP |
-| Settings for sampling, intervals and queue sizes | Every request is recorded, and a collector can sample |
+| Settings for sampling, intervals and queue sizes | Every request is recorded unless the caller says otherwise, and a collector can sample |
 | Exported logs | They are on stdout, where platforms already collect them |
 
 ## Error responses

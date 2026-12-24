@@ -40,6 +40,9 @@ pub async fn log_request(metrics: Option<Metrics>, request: Request, next: Next)
     } = ids.clone();
     let span = logging::request_span(ids.clone());
     let telemetry = RequestTelemetry::start(&span, &request, &ids, metrics.as_ref());
+    if let Some(trace_ids) = telemetry.trace_ids() {
+        logging::add_trace_ids(&span, trace_ids);
+    }
 
     let mut response = async {
         let mut line = RequestLine::start(&request, telemetry);

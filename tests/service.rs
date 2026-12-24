@@ -1013,3 +1013,31 @@ fn a_stalled_collector_does_not_delay_the_exit_after_the_shutdown_timeout() {
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(1300), "{elapsed:?}");
 }
+
+#[test]
+fn a_request_with_a_traceparent_continues_the_callers_trace() {
+    let collector = Collector::start();
+    let request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                   traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\
+                   tracestate: vendor=state-marker\r\n\r\n";
+
+    let (_, lines) = serve_and_stop(
+        &[(ENDPOINT, &collector.endpoint()), ("LOG_LEVEL", "trace")],
+        &[request],
+    );
+
+    let spans = collector.spans();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(hex(&spans[0].trace_id), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(hex(&spans[0].parent_span_id), "00f067aa0ba902b7");
+    assert_eq!(spans[0].trace_state, "vendor=state-marker");
+    let line = lines.iter().find(|line| line["message"] == "request");
+    let line = line.unwrap();
+    assert_eq!(line["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(line["span_id"], hex(&spans[0].span_id));
+    assert!(!format!("{lines:?}").contains("state-marker"), "{lines:?}");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
