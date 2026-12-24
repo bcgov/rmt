@@ -28,6 +28,22 @@ _Avoid_: Deadline, which suggests a limit shared across services
 The largest request body, in bytes, that a service accepts.
 _Avoid_: Payload limit, upload limit
 
+**Upstream**:
+Another service that this one calls over HTTP to do its work.
+_Avoid_: Dependency, which also covers databases and code libraries; backend
+
+**Attempt**:
+One request sent to an upstream. A call has at least one, and each retry adds another.
+_Avoid_: Call, which is all the attempts together; try
+
+**Attempt timeout**:
+The longest one attempt may take, from opening the connection to reading the whole response body.
+_Avoid_: Request timeout, which limits a request that the service receives
+
+**Call timeout**:
+The longest a whole call to an upstream may take, including every attempt and the waits between them.
+_Avoid_: Request timeout, deadline, total timeout
+
 **Liveness**:
 Whether a service can still answer requests at all. The remedy for losing it is a restart, so it never depends on another service.
 _Avoid_: Health, which does not say whether to restart or send traffic elsewhere

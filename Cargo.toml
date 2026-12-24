@@ -17,7 +17,9 @@ opentelemetry-http = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "metrics", "trace"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "trace"] }
+percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
 prost = { version = "0.14.4", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
@@ -29,3 +31,4 @@ uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", 
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+wiremock = "0.6.5"

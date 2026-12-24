@@ -24,6 +24,16 @@ pub enum Error {
     /// The service has been told to stop. Only for `/readyz`, because other requests are still
     /// served. Expected, so its request line is not an `ERROR`.
     ShuttingDown,
+    /// An upstream took too long to answer. The client never sees the cause, which goes to the
+    /// request line.
+    UpstreamTimeout {
+        cause: String,
+    },
+    /// A call to an upstream failed in another way, or returned a status that the handler does not
+    /// want. The client never sees the cause, which goes to the request line.
+    UpstreamFailed {
+        cause: String,
+    },
     /// Any unexpected error. The client never sees the cause, which goes to the request line.
     Internal(BoxError),
 }
@@ -35,6 +45,8 @@ impl Error {
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Timeout | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+            Self::UpstreamTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+            Self::UpstreamFailed { .. } => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -64,7 +76,7 @@ impl Error {
         matches!(self, Self::ShuttingDown)
     }
 
-    /// What to log about an error that is the service's fault: for an unexpected error, the full
+    /// What to log about an error that is not the client's fault: for an unexpected error, the full
     /// chain of causes, outermost first.
     pub fn logged_error(&self) -> Option<String> {
         let error = match self {
@@ -73,6 +85,9 @@ impl Error {
             | Self::BodyTooLarge
             | Self::ShuttingDown => return None,
             Self::Timeout => return Some("the request timed out".to_owned()),
+            Self::UpstreamTimeout { cause } | Self::UpstreamFailed { cause } => {
+                return Some(cause.clone());
+            }
             Self::Internal(error) => error,
         };
         Some(chain(error.as_ref()))
