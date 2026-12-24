@@ -39,3 +39,7 @@ _Avoid_: Grace period, which platforms use for the whole time they allow for sto
 **Shutdown timeout**:
 The longest a service waits for received requests to finish once it has stopped accepting new ones.
 _Avoid_: Grace period, request timeout
+
+**Integration test**:
+A test of the service in the form in which it is deployed, or together with a real dependency.
+_Avoid_: End-to-end test, or using the term for a test that starts the compiled program on its own

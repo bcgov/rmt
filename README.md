@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first six milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), and a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown). Later milestones are listed in the [roadmap](#roadmap).
+The first six milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), and a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown). The seventh, Deployment, is in progress: the service can be built as a [container image](#container-image). Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -401,6 +401,44 @@ The service has [timeouts](#timeouts), a [request body limit](#request-body-limi
 
 Add the ones your service needs, in a proxy or in the service itself.
 
+## Container image
+
+`make docker-build` builds a small image of the service for your machine's architecture, named after the Cargo package in lower case. Docker does not allow a package name that starts or ends with `-` or `_`, or that contains `-_`, `_-` or `___`. The build needs Docker with BuildKit, the default builder since Docker 23:
+
+```sh
+make docker-build
+docker run --rm -p 127.0.0.1:8080:8080 rmt
+```
+
+| Property | Value |
+|---|---|
+| Base | `gcr.io/distroless/cc-debian13:nonroot`, which has glibc but no shell |
+| User | `65532`, not root. It is a number, so that Kubernetes can enforce `runAsNonRoot`. |
+| Main process | The service itself, so it receives `SIGTERM` directly |
+| Variables set | Only `HTTP_HOST=0.0.0.0`, because `127.0.0.1` cannot be reached from outside the container. Every other [default](#configuration) is the same. |
+
+- It also runs with a read-only filesystem, no capabilities and no privilege escalation: `--read-only --cap-drop=ALL --security-opt=no-new-privileges`.
+- `docker stop` allows 10 seconds by default, less than the default shutdown timeout. See [choosing the shutdown timeout](#choosing-the-shutdown-timeout).
+- Every build checks for newer base images, to get their security fixes. Two builds of one commit can therefore differ.
+- The Rust version is in both `rust-toolchain.toml` and `Dockerfile`. Change them together: the build fails if they differ.
+- The build fails if `Cargo.lock` does not match `Cargo.toml`.
+- Compiled dependencies are kept in Docker's build cache, so a change to the source recompiles only the service.
+- `.dockerignore` lists the only files that a build can read. Add to it anything else that the program is compiled from, such as `build.rs`.
+- Do not set `panic = "abort"` in `Cargo.toml`. A [panic in a handler](#panics) would then stop the service instead of returning a 500.
+
+### Integration tests
+
+`make test-integration` builds the image and tests the real container, through the `docker` command and a published port. The tests are in `tests/container.rs`, and cover only what packaging can break. They are marked `#[ignore]`, so `make test` and `make check` skip them and need no Docker. They use free ports and unique names, so they can run next to your own containers.
+
+### Not included
+
+| Not included | Why |
+|---|---|
+| Publishing the image | The registry, tags and credentials depend on the service, and nothing uses the template's own image |
+| Kubernetes manifests | They depend on the platform that runs the service |
+| Image scanning | It needs another tool, and a rule for which findings block a release. `make deny` still covers the crates. |
+| A Docker health check | Platforms call [`/livez` and `/readyz`](#health-checks) over HTTP, and the image has no shell or HTTP client to run a check with |
+
 ## Roadmap
 
 Implement each milestone independently while preserving existing functionality.
@@ -495,6 +533,7 @@ Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible
 
 - [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml` on first use.
 - A C linker and GNU Make.
+- Docker, only for the [container image](#container-image) and its tests.
 - [cargo-deny](https://embarkstudios.github.io/cargo-deny/), for `make check`:
 
   ```sh
@@ -520,27 +559,27 @@ To keep behaviour the same on every platform:
 
 ### Commands
 
-The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent. Commands from the Quality gates milestone are available now; the others are planned and arrive with their milestones.
+The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent. `make up`, `make down` and the `infra` commands are planned; the others are available now.
 
 | Command | Purpose | Milestone |
 |---|---|---|
 | `make run` | Run the service with Cargo | Quality gates |
-| `make test` | Run unit tests | Quality gates |
+| `make test` | Run every test that needs no Docker, including tests of the compiled program | Quality gates |
 | `make lint` | Check formatting and run Clippy | Quality gates |
 | `make deny` | Scan dependencies for vulnerabilities, licences, banned crates, and sources | Quality gates |
-| `make check` | Run `lint`, `test`, and `deny`, the same checks as continuous integration | Quality gates |
-| `make docker-build` | Build the container image | Deployment |
+| `make check` | Run `lint`, `test`, and `deny` | Quality gates |
+| `make docker-build` | Build the [container image](#container-image) for this machine | Deployment |
 | `make up` / `make down` | Start or stop the containerized service | Deployment |
-| `make test-integration` | Run integration tests | Deployment |
+| `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
 
-Run `make check` before opening a pull request. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it on every pull request to `main`, and again on `main` after each merge.
+Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration` on every pull request to `main`, and again on `main` after each merge.
 
 ### Local workflow
 
 For daily development, run dependencies in Docker Compose and the service with `make run`. This keeps incremental builds fast and debugging simple. Use `make up` to verify the container itself.
 
-- Docker is not required until a service uses a containerized dependency.
+- Docker is not required to run the service or `make check`, until a service uses a containerized dependency.
 - Each capability adds its own Docker Compose service with a health check, so it can be removed independently.
 
 ## Cross-Language Consistency

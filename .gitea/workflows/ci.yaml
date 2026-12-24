@@ -48,3 +48,29 @@ jobs:
 
       - name: Check
         run: make check
+
+  # Needs a runner whose jobs can reach Docker, and share its network.
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo=""
+          if [ "$(id -u)" -ne 0 ]; then sudo="sudo"; fi
+          $sudo apt-get update
+          $sudo apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev make
+
+      - name: Install Rust
+        run: |
+          curl -fsSL -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # Installs the version pinned in rust-toolchain.toml.
+          "$HOME/.cargo/bin/rustup" toolchain install
+
+      - name: Integration tests
+        run: make test-integration

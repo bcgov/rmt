@@ -1,9 +1,12 @@
 //! The compiled program: what it logs and how it exits.
 
 mod common;
+// Not in `common`, because its other users would get unused code warnings.
+#[path = "common/http.rs"]
+mod http;
 
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -15,13 +18,11 @@ use std::{
 };
 
 use common::{SERVICE, log_lines};
+use http::{GET_ROOT, assert_greeting, send};
 use serde_json::Value;
 
 const START_ATTEMPTS: usize = 5;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-/// Shorter than `START_TIMEOUT`, so that a silent process on the port does not hide
-/// that the service has exited.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shorter than the default shutdown timeout, so that a test fails if the service waits for it.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -233,18 +234,6 @@ impl Drop for Running {
     }
 }
 
-const GET_ROOT: &str = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-
-/// Sends a request over a real connection, and reads until the service closes it.
-fn send(address: SocketAddr, request: &str) -> io::Result<String> {
-    let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT)?;
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-    stream.write_all(request.as_bytes())?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
-    Ok(response)
-}
-
 /// Waits until the port answers. Returns `None` if the service exits first.
 fn first_response(running: &mut Running, address: SocketAddr, request: &str) -> Option<String> {
     let deadline = Instant::now() + START_TIMEOUT;
@@ -303,8 +292,7 @@ fn serve_request(variables: &[(&str, &str)], request: &str) -> (SocketAddr, Stri
 /// Serves one `GET /`, which must succeed.
 fn serve_one_request(variables: &[(&str, &str)]) -> (SocketAddr, Vec<Value>) {
     let (address, response, lines) = serve_request(variables, GET_ROOT);
-    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-    assert!(response.ends_with("\r\n\r\nHello, world!"), "{response}");
+    assert_greeting(&response);
     (address, lines)
 }
 
