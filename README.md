@@ -403,7 +403,7 @@ Add the ones your service needs, in a proxy or in the service itself.
 
 ## Container image
 
-`make docker-build` builds a small image of the service for your machine's architecture, named after the Cargo package in lower case. Docker does not allow a package name that starts or ends with `-` or `_`, or that contains `-_`, `_-` or `___`. The build needs Docker with BuildKit, the default builder since Docker 23:
+`make docker-build` builds a small image of the service for your machine's architecture, or [another](#architectures), named after the Cargo package in lower case. Docker does not allow a package name that starts or ends with `-` or `_`, or that contains `-_`, `_-` or `___`. The build needs Docker with BuildKit, the default builder since Docker 23:
 
 ```sh
 make docker-build
@@ -425,6 +425,20 @@ docker run --rm -p 127.0.0.1:8080:8080 rmt
 - Compiled dependencies are kept in Docker's build cache, so a change to the source recompiles only the service.
 - `.dockerignore` lists the only files that a build can read. Add to it anything else that the program is compiled from, such as `build.rs`.
 - Do not set `panic = "abort"` in `Cargo.toml`. A [panic in a handler](#panics) would then stop the service instead of returning a 500.
+
+### Architectures
+
+The image can be built for `amd64` and `arm64`. To build for the one that is not your machine's, name it:
+
+```sh
+make docker-build PLATFORM=linux/arm64
+```
+
+- `PLATFORM` is `linux/amd64` or `linux/arm64`. Any other value fails.
+- The image gets the architecture as its tag, such as `rmt:arm64`, so it does not replace the image for your own machine. `make test-integration` without `PLATFORM` always tests the latter.
+- The program is cross-compiled, so building needs no emulation. Running the image on a machine of another architecture does.
+- No crate compiles C code today, so the build installs only a cross-linker and the target's C library. A crate that does compile C code may need more, such as the target's version of a system library.
+- Continuous integration builds the `arm64` image but never runs it. Run `make test-integration` on an `arm64` machine to test it.
 
 ### Integration tests
 
@@ -568,12 +582,12 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make lint` | Check formatting and run Clippy | Quality gates |
 | `make deny` | Scan dependencies for vulnerabilities, licences, banned crates, and sources | Quality gates |
 | `make check` | Run `lint`, `test`, and `deny` | Quality gates |
-| `make docker-build` | Build the [container image](#container-image) for this machine | Deployment |
+| `make docker-build` | Build the [container image](#container-image) for this machine, or for [another architecture](#architectures) with `PLATFORM=linux/arm64` | Deployment |
 | `make up` / `make down` | Start or stop the containerized service | Deployment |
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
 
-Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration` on every pull request to `main`, and again on `main` after each merge.
+Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration`, and builds the `arm64` image, on every pull request to `main`, and again on `main` after each merge.
 
 ### Local workflow
 

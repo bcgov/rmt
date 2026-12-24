@@ -72,5 +72,10 @@ jobs:
           # Installs the version pinned in rust-toolchain.toml.
           "$HOME/.cargo/bin/rustup" toolchain install
 
+      # Cross-compiled, and never run.
+      - name: Build the arm64 image
+        run: make docker-build PLATFORM=linux/arm64
+
+      # On the runner's own architecture, amd64.
       - name: Integration tests
         run: make test-integration

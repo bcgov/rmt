@@ -6,7 +6,12 @@ CARGO_DENY_VERSION := 0.22.3
 # The image is named after the package, so renaming the template renames it too. Docker allows
 # only lower case.
 IMAGE := $(shell sed -n 's/^name = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1 | tr '[:upper:]' '[:lower:]')
-IMAGE_ID_FILE := target/docker-image-id
+# Builds for this machine if empty. Otherwise linux/amd64 or linux/arm64.
+PLATFORM ?=
+# An image for a named platform gets its own tag and ID file, such as rmt:arm64, so that it never
+# replaces the one for this machine.
+IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
+IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
 .PHONY: run test lint deny check docker-build test-integration
 
@@ -33,8 +38,12 @@ check: lint test deny
 
 # --pull gets the current base images, with their security fixes.
 docker-build:
+	@case "$(PLATFORM)" in \
+		""|linux/amd64|linux/arm64) ;; \
+		*) echo "Unsupported PLATFORM: $(PLATFORM). Use linux/amd64 or linux/arm64." >&2; exit 1 ;; \
+	esac
 	@mkdir -p $(dir $(IMAGE_ID_FILE))
-	docker build --pull --tag $(IMAGE) --iidfile $(IMAGE_ID_FILE) .
+	docker build --pull $(if $(PLATFORM),--platform $(PLATFORM) )--tag $(IMAGE_TAG) --iidfile $(IMAGE_ID_FILE) .
 
 # Uses the ID, because another build on the same Docker could move the tag.
 test-integration: docker-build
