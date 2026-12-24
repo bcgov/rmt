@@ -130,7 +130,7 @@ cp .env.example .env
 
 `make run` and [`make up`](#docker-compose) load `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
 
-Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops the command with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged.
+Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops the command with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. With `make up`, Compose [checks `HTTP_PORT` first](#docker-compose).
 
 Add each new setting to `.env.example` with a value that is safe to publish, and to `environment` in `compose.yaml`. Otherwise it never reaches the container that `make up` starts.
 

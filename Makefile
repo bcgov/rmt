@@ -16,8 +16,8 @@ unexport DOCKER_DEFAULT_PLATFORM
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
 IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
-# The options keep .env, which could name another file or project, from changing what `up` and `down`
-# act on. Compose itself reads /dev/null instead of .env. Keep in step with tests/container.rs.
+# Naming the file and the project keeps `up` and `down` on the same ones, whatever .env sets.
+# Compose itself reads /dev/null instead of .env. Keep in step with tests/container.rs.
 COMPOSE := docker compose --env-file /dev/null --file compose.yaml --project-name $(IMAGE)
 
 .PHONY: run test lint deny check docker-build up down test-integration

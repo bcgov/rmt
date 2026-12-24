@@ -1,5 +1,5 @@
-//! The container image and the Compose file: what only packaging can break. Reached through the `docker` command, the
-//! published port, stdout and the exit code.
+//! The container image and the Compose file: what only packaging can break. Reached through the
+//! `docker` command, the published port, stdout and the exit code.
 
 // Not through `common`, whose other helpers would give unused code warnings here.
 #[path = "common/http.rs"]
@@ -119,7 +119,14 @@ impl Compose {
 
     /// Keep in step with `make up`.
     fn run(&self, arguments: &[&str]) -> Output {
-        Command::new("sh")
+        let mut command = Command::new("sh");
+        // Settings in the developer's shell would reach the container too.
+        for (name, _) in env::vars_os() {
+            if name.to_string_lossy().starts_with("HTTP_") {
+                command.env_remove(name);
+            }
+        }
+        command
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .arg("scripts/with-env.sh")
             .arg(&self.env_file)

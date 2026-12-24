@@ -509,14 +509,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn env_example_lists_the_defaults() {
-        let variables: Vec<(&str, &str)> = include_str!("../.env.example")
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| line.split_once('=').expect("line should be KEY=value"))
-            .collect();
-
+    /// The name of every setting, sorted.
+    fn requested_names() -> Vec<String> {
         let requested = RefCell::new(Vec::new());
         Config::load(|name| {
             requested.borrow_mut().push(name.to_owned());
@@ -525,9 +519,38 @@ mod tests {
         .unwrap();
         let mut requested = requested.into_inner();
         requested.sort_unstable();
+        requested
+    }
+
+    #[test]
+    fn env_example_lists_the_defaults() {
+        let variables: Vec<(&str, &str)> = include_str!("../.env.example")
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.split_once('=').expect("line should be KEY=value"))
+            .collect();
+
+        let requested = requested_names();
         let mut listed: Vec<&str> = variables.iter().map(|(name, _)| *name).collect();
         listed.sort_unstable();
         assert_eq!(listed, requested);
         assert_eq!(load(&variables), Ok(Config::default()));
+    }
+
+    #[test]
+    fn compose_file_passes_on_every_setting() {
+        let lines: Vec<&str> = include_str!("../compose.yaml")
+            .lines()
+            .map(str::trim)
+            .collect();
+
+        for name in requested_names() {
+            // The container must listen on every address, whatever the developer's settings say.
+            let entry = match name.as_str() {
+                "HTTP_HOST" => "- HTTP_HOST=0.0.0.0".to_owned(),
+                _ => format!("- {name}"),
+            };
+            assert!(lines.contains(&entry.as_str()), "{entry:?} is missing");
+        }
     }
 }
