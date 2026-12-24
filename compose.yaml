@@ -15,6 +15,7 @@ services:
       - HTTP_SHUTDOWN_DELAY_MS
       - HTTP_SHUTDOWN_TIMEOUT_MS
       - LOG_LEVEL
+      - OTEL_EXPORTER_OTLP_ENDPOINT
     # Only on this machine. Keep the default in step with src/config.rs.
     ports:
       - "127.0.0.1:${HTTP_PORT-8080}:${HTTP_PORT-8080}"

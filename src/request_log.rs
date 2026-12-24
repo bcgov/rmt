@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::{
     error::{self, Error},
     logging::{self, RequestIds},
+    telemetry::RequestTrace,
 };
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -36,9 +37,11 @@ pub async fn log_request(request: Request, next: Next) -> Response {
         request_id,
         correlation_id,
     } = ids.clone();
+    let span = logging::request_span(ids.clone());
+    let trace = RequestTrace::start(&span, &request, &ids);
 
     let mut response = async {
-        let mut line = RequestLine::start(&request);
+        let mut line = RequestLine::start(&request, trace);
         // The panic itself is logged by `logging::report_panics`.
         let mut response = AssertUnwindSafe(next.run(request))
             .catch_unwind()
@@ -51,7 +54,7 @@ pub async fn log_request(request: Request, next: Next) -> Response {
         line.quiet = response.extensions().get::<Quiet>().is_some();
         response
     }
-    .instrument(logging::request_span(ids))
+    .instrument(span)
     .await;
 
     let headers = response.headers_mut();
@@ -82,7 +85,7 @@ fn header_value(id: &str) -> HeaderValue {
     HeaderValue::from_str(id).expect("an ID should contain only characters allowed in a header")
 }
 
-/// Logs the request when dropped, because a request whose client disconnects never finishes:
+/// Logs the request and ends its span when dropped, because a request whose client disconnects never finishes:
 /// the server drops it.
 struct RequestLine {
     method: Method,
@@ -96,10 +99,11 @@ struct RequestLine {
     expected: bool,
     /// What went wrong, if it is the fault of the service.
     error: Option<String>,
+    trace: RequestTrace,
 }
 
 impl RequestLine {
-    fn start(request: &Request) -> Self {
+    fn start(request: &Request, trace: RequestTrace) -> Self {
         Self {
             method: request.method().clone(),
             // Without the query string, which may hold secrets.
@@ -109,12 +113,14 @@ impl RequestLine {
             quiet: false,
             expected: false,
             error: None,
+            trace,
         }
     }
 }
 
 impl Drop for RequestLine {
     fn drop(&mut self) {
+        self.trace.end(self.status);
         let Self {
             method,
             path,

@@ -1,10 +1,11 @@
 use std::{
     ffi::OsString,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
     time::Duration,
 };
 
+use axum::http::Uri;
 use tracing::Level;
 
 const HTTP_HOST: &str = "HTTP_HOST";
@@ -14,6 +15,7 @@ const HTTP_REQUEST_BODY_LIMIT_BYTES: &str = "HTTP_REQUEST_BODY_LIMIT_BYTES";
 const HTTP_SHUTDOWN_DELAY_MS: &str = "HTTP_SHUTDOWN_DELAY_MS";
 const HTTP_SHUTDOWN_TIMEOUT_MS: &str = "HTTP_SHUTDOWN_TIMEOUT_MS";
 const LOG_LEVEL: &str = "LOG_LEVEL";
+const OTEL_EXPORTER_OTLP_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 /// Settings read once at startup.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub struct Config {
     /// See "Shutdown timeout" in `GLOSSARY.md`.
     pub shutdown_timeout: Duration,
     pub log_level: Level,
+    /// The base address of the collector. Without it, telemetry is off.
+    pub otlp_endpoint: Option<String>,
 }
 
 impl Default for Config {
@@ -39,6 +43,7 @@ impl Default for Config {
             shutdown_delay: Duration::ZERO,
             shutdown_timeout: Duration::from_secs(20),
             log_level: Level::INFO,
+            otlp_endpoint: None,
         }
     }
 }
@@ -97,6 +102,13 @@ impl Config {
             "must be error, warn, info, debug or trace",
             parse_level,
         );
+        let otlp_endpoint = read(
+            OTEL_EXPORTER_OTLP_ENDPOINT,
+            lookup(OTEL_EXPORTER_OTLP_ENDPOINT),
+            default.otlp_endpoint,
+            "must be http://host[:port][/path], without credentials, a query or a fragment",
+            |value| parse_endpoint(value).map(Some),
+        );
 
         match (
             host,
@@ -106,6 +118,7 @@ impl Config {
             shutdown_delay,
             shutdown_timeout,
             log_level,
+            otlp_endpoint,
         ) {
             (
                 Ok(host),
@@ -115,6 +128,7 @@ impl Config {
                 Ok(shutdown_delay),
                 Ok(shutdown_timeout),
                 Ok(log_level),
+                Ok(otlp_endpoint),
             ) => Ok(Self {
                 http_address: SocketAddr::new(host, port),
                 request_timeout,
@@ -122,6 +136,7 @@ impl Config {
                 shutdown_delay,
                 shutdown_timeout,
                 log_level,
+                otlp_endpoint,
             }),
             (
                 host,
@@ -131,6 +146,7 @@ impl Config {
                 shutdown_delay,
                 shutdown_timeout,
                 log_level,
+                otlp_endpoint,
             ) => Err([
                 host.err(),
                 port.err(),
@@ -139,6 +155,7 @@ impl Config {
                 shutdown_delay.err(),
                 shutdown_timeout.err(),
                 log_level.err(),
+                otlp_endpoint.err(),
             ]
             .into_iter()
             .flatten()
@@ -206,6 +223,39 @@ fn parse_level(value: &str) -> Option<Level> {
     }
 }
 
+fn parse_endpoint(value: &str) -> Option<String> {
+    let rest = value.strip_prefix("http://")?;
+    // `Uri` accepts a query, and drops a fragment without an error.
+    if value.contains(['?', '#']) || value.parse::<Uri>().is_err() {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (address, port) = rest.split_once(']')?;
+            address.parse::<Ipv6Addr>().ok()?;
+            let port = match port {
+                "" => None,
+                port => Some(port.strip_prefix(':')?),
+            };
+            (None, port)
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (Some(host), Some(port)),
+            None => (Some(authority), None),
+        },
+    };
+    // Also rejects credentials, because `@` is not part of a name.
+    let valid_host = host.is_none_or(|host| {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    });
+    let valid_port = port.is_none_or(|port| parse_port(port).is_some());
+    (valid_host && valid_port).then(|| value.to_owned())
+}
+
 /// Never holds the rejected value, which may be secret.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidSetting {
@@ -231,6 +281,8 @@ mod tests {
     const SHUTDOWN_TIMEOUT_ERROR: &str =
         "HTTP_SHUTDOWN_TIMEOUT_MS: must be a whole number from 1 to 3600000";
     const LEVEL_ERROR: &str = "LOG_LEVEL: must be error, warn, info, debug or trace";
+    const ENDPOINT_ERROR: &str = "OTEL_EXPORTER_OTLP_ENDPOINT: must be http://host[:port][/path], \
+                                  without credentials, a query or a fragment";
 
     fn load(variables: &[(&str, &str)]) -> Result<Config, Vec<String>> {
         Config::load(|name| {
@@ -462,6 +514,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn otlp_endpoint_is_absent_by_default_and_accepts_names_addresses_ports_and_paths() {
+        let endpoint = |variables: &[(&str, &str)]| load(variables).unwrap().otlp_endpoint;
+
+        assert_eq!(endpoint(&[]), None);
+        for value in [
+            "http://collector",
+            "http://collector:4318",
+            "http://otel_collector.monitoring.svc.cluster.local:4318",
+            "http://127.0.0.1:4318",
+            "http://[::1]:4318",
+            "http://[::1]",
+            "http://collector:4318/",
+            "http://collector:4318/some/path",
+            "http://collector:4318/team@home",
+        ] {
+            assert_eq!(
+                endpoint(&[("OTEL_EXPORTER_OTLP_ENDPOINT", value)]).as_deref(),
+                Some(value)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_otlp_endpoints_are_rejected() {
+        for value in [
+            "",
+            " ",
+            " http://collector:4318",
+            "http://collector:4318 ",
+            "http://collector:4318\n",
+            "collector:4318",
+            "collector",
+            "/v1/traces",
+            "https://collector:4318",
+            "grpc://collector:4317",
+            "http:/collector",
+            "http://",
+            "http:///path",
+            "http://:4318",
+            "http://collector:",
+            "http://collector:0",
+            "http://collector:65536",
+            "http://collector:+80",
+            "http://collector:port",
+            "http://collector:4318:4318",
+            "http://user:secret@collector:4318",
+            "http://user@collector",
+            "http://@collector",
+            "http://collector:4318?token=secret",
+            "http://collector:4318/path?",
+            "http://collector:4318#fragment",
+            "http://collector:4318/path#",
+            "http://col lector",
+            "http://collector/a path",
+            "http://coll%65ctor",
+            "http://collector,other",
+            "http://::1",
+            "http://[::1",
+            "http://[collector]:4318",
+            "http://[127.0.0.1]:4318",
+            "http://[::1]4318",
+        ] {
+            assert_eq!(
+                load(&[("OTEL_EXPORTER_OTLP_ENDPOINT", value)]),
+                Err(vec![ENDPOINT_ERROR.to_owned()]),
+                "{value:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_unicode_values_are_rejected() {
@@ -478,7 +601,8 @@ mod tests {
                 BODY_LIMIT_ERROR,
                 SHUTDOWN_DELAY_ERROR,
                 SHUTDOWN_TIMEOUT_ERROR,
-                LEVEL_ERROR
+                LEVEL_ERROR,
+                ENDPOINT_ERROR
             ]
         );
     }
@@ -494,6 +618,7 @@ mod tests {
                 ("HTTP_SHUTDOWN_DELAY_MS", "5s"),
                 ("HTTP_SHUTDOWN_TIMEOUT_MS", "20s"),
                 ("LOG_LEVEL", "INFO"),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4318"),
             ]),
             Err([
                 HOST_ERROR,
@@ -502,7 +627,8 @@ mod tests {
                 BODY_LIMIT_ERROR,
                 SHUTDOWN_DELAY_ERROR,
                 SHUTDOWN_TIMEOUT_ERROR,
-                LEVEL_ERROR
+                LEVEL_ERROR,
+                ENDPOINT_ERROR
             ]
             .map(str::to_owned)
             .to_vec())
@@ -524,17 +650,27 @@ mod tests {
 
     #[test]
     fn env_example_lists_the_defaults() {
-        let variables: Vec<(&str, &str)> = include_str!("../.env.example")
+        // A setting without a default is commented out, with no space after the `#`.
+        let (without_default, variables): (Vec<_>, Vec<_>) = include_str!("../.env.example")
             .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter(|line| !line.is_empty() && *line != "#" && !line.starts_with("# "))
             .map(|line| line.split_once('=').expect("line should be KEY=value"))
+            .partition(|(name, _)| name.starts_with('#'));
+        let without_default: Vec<(&str, &str)> = without_default
+            .into_iter()
+            .map(|(name, value)| (&name[1..], value))
             .collect();
 
-        let requested = requested_names();
-        let mut listed: Vec<&str> = variables.iter().map(|(name, _)| *name).collect();
+        let mut listed: Vec<&str> = variables
+            .iter()
+            .chain(&without_default)
+            .map(|(name, _)| *name)
+            .collect();
         listed.sort_unstable();
-        assert_eq!(listed, requested);
+        assert_eq!(listed, requested_names());
         assert_eq!(load(&variables), Ok(Config::default()));
+        assert_eq!(without_default.len(), 1);
+        assert!(load(&without_default).is_ok());
     }
 
     #[test]

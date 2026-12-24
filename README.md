@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first seven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. Later milestones are listed in the [roadmap](#roadmap).
+The first seven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The eighth, observability, is in progress: the service can already export [traces](#traces). Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -106,6 +106,7 @@ The service reads its settings from environment variables once, at startup. It s
 | `HTTP_SHUTDOWN_DELAY_MS` | A whole number from 0 to 3600000, in milliseconds. See [choosing the shutdown delay](#choosing-the-shutdown-delay). | `0` |
 | `HTTP_SHUTDOWN_TIMEOUT_MS` | A whole number from 1 to 3600000, in milliseconds. See [graceful shutdown](#graceful-shutdown). | `20000` |
 | `LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`, in lower case | `info` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://host[:port][/path]`, where the host is a name or an IP address. `https://`, credentials, a query and a fragment are invalid. See [telemetry](#telemetry). | None: telemetry is off |
 
 Every setting follows the same rules:
 
@@ -132,7 +133,7 @@ cp .env.example .env
 
 Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops the command with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. With `make up`, Compose [checks `HTTP_PORT` first](#docker-compose).
 
-Add each new setting to `.env.example` with a value that is safe to publish, and to `environment` in `compose.yaml`. Otherwise it never reaches the container that `make up` starts.
+Add each new setting to `.env.example` with a value that is safe to publish, commented out if it has no default, and to `environment` in `compose.yaml`. Otherwise it never reaches the container that `make up` starts.
 
 ## Health checks
 
@@ -155,6 +156,7 @@ On success, both return 200 with content type `application/json` and this body:
 - There is no startup endpoint, because the port opens only when the service is ready.
 - Both use `HTTP_PORT`, because a separate port could answer while the main one is stuck. They reveal nothing sensitive, but a proxy can block the paths.
 - Successful calls are logged at `DEBUG`, so they do not fill the logs at the default `LOG_LEVEL`. See [request lines](#request-lines).
+- They have no [traces](#traces).
 
 ## Timeouts
 
@@ -188,7 +190,8 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 1. It logs `shutting down`. For `HTTP_SHUTDOWN_DELAY_MS`, the [shutdown delay](GLOSSARY.md), it still accepts connections and serves requests, but `/readyz` returns 503, and every response has `Connection: close` and closes its connection. Only a response that switches protocols, such as to WebSockets, does not. The delay is 0 by default, which skips this step.
 2. It closes the port, so new connections are refused.
 3. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
-4. The process exits when they have all finished, or when `HTTP_SHUTDOWN_TIMEOUT_MS` expires, 20 seconds by default. The timeout starts when the port closes, and cannot be switched off.
+4. When they have all finished, it sends the [traces](#traces) that still wait, if telemetry is on, and exits. Sending takes at most 5 seconds, or what remains of the shutdown timeout if that is less. If the collector does not answer in time, those traces are lost, but the exit code does not change.
+5. If `HTTP_SHUTDOWN_TIMEOUT_MS` expires first, 20 seconds by default, the process exits without waiting for the rest. The timeout starts when the port closes, and cannot be switched off.
 
 The longest shutdown is therefore the delay plus the timeout, and up to 20 milliseconds of cleanup if requests are cut off or stdout has stalled.
 
@@ -208,6 +211,8 @@ These are not waited for:
 
 - Tasks started with `tokio::spawn` or `spawn_blocking`. They stop wherever they are when the process exits.
 - Connections that a route has taken over, such as WebSockets.
+
+After an expired timeout or a second signal, traces that still wait are lost.
 
 Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
 
@@ -320,12 +325,13 @@ The service never logs a request's query string, headers or body, at any `LOG_LE
 
 **Never put a secret, or request data that may hold one, in any of these places:**
 
-| Place | Why it is logged |
+| Place | Where it goes |
 |---|---|
-| A path | `path` is the real path, not the route's pattern. Accept a token in a header or the body, not in a route such as `/reset/{token}`. |
+| A path | `path` is the real path, not the route's pattern, and so is `url.path` in [traces](#traces). Accept a token in a header or the body, not in a route such as `/reset/{token}`. |
 | An error or any of its causes | `error` has the text of the whole chain when a handler returns an unexpected error |
 | A panic message | `error` has it as it is. This includes the errors that `unwrap` and `expect` print. |
 | Your own log calls | Every field and message is logged as it is |
+| Your own spans | The name and every field are sent to the collector as they are, if [telemetry](#telemetry) is on |
 
 Errors are the easiest to miss, because a library's error text can contain its input. Parsing errors often do:
 
@@ -342,6 +348,72 @@ let pin: u16 = serde_json::from_str(&stored).map_err(|_| "the stored PIN is not 
 ```
 
 Axum logs why an extractor rejected a request at `TRACE`, and that text can contain the input too. `Json` and `Query` do this with the body and the query string. They need Axum features that are not enabled here. If you enable them, do not use `trace` where requests hold real secrets.
+
+## Telemetry
+
+The service can push [telemetry](GLOSSARY.md) to an [OpenTelemetry](https://opentelemetry.io) collector. So far this is traces; metrics are part of the same [milestone](#roadmap). Set the collector's address to turn it on:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make run
+```
+
+- Traces go to `/v1/traces` below that address, over OTLP: HTTP with protobuf. [ADR 0004](docs/adr/0004-push-telemetry-over-otlp.md) explains the choice.
+- Spans are sent every 5 seconds, or sooner if 512 are waiting. At most 2048 wait: more are dropped.
+- A collector that is down or slow does not affect requests. At a shutdown, it can [delay the exit](#graceful-shutdown) by up to 5 seconds.
+- Exports ignore proxy variables such as `HTTP_PROXY`.
+- Other `OTEL_*` variables are unsupported. Most have no effect, but the OpenTelemetry library still adds the headers in `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` to every export.
+
+Every export names the service that sent it:
+
+| Attribute | Value |
+|---|---|
+| `service.name` | The Cargo package name, the same as `service` in the [logs](#logging) |
+| `service.version` | The Cargo package version |
+| `service.instance.id` | A random UUID for each process |
+| `telemetry.sdk.language`, `telemetry.sdk.name`, `telemetry.sdk.version` | The OpenTelemetry library |
+
+### Traces
+
+Every request has one server span, except [health checks](#health-checks). It is named by the method and the route's pattern, such as `GET /orders/{id}`, or only by the method if no route matches. Like `duration_ms` in the [request line](#request-lines), it ends when the response is ready to send.
+
+| Attribute | Value |
+|---|---|
+| `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know. The span's name then has `HTTP` instead. |
+| `http.request.method_original` | The real method, only if the other is `_OTHER` |
+| `http.route` | The route's pattern. Absent if no route matches. |
+| `http.response.status_code` | The status. Absent if the request was cancelled. |
+| `error.type` | Only for the failures in the next table |
+| `url.path` | The real path, without the query string |
+| `url.scheme` | Always `http`, also behind a proxy that handles TLS |
+| `network.protocol.version` | `1.1` or `1.0` |
+| `request_id`, `correlation_id` | The [IDs](#request-and-correlation-ids) in the logs and the response |
+
+| Outcome | `error.type` | Span status |
+|---|---|---|
+| A status below 500 | Absent | Unset |
+| 5xx, including a [timeout](#request-timeout) | The status, such as `500` | Error |
+| The client disconnected, or a [shutdown](#graceful-shutdown) cut the request off | `cancelled` | Error |
+
+To add a span of your own, use `tracing`. It becomes part of the request's trace, with its fields as attributes:
+
+```rust
+let span = tracing::info_span!("load order", order = id);
+let order = load_order(id).instrument(span).await?;
+```
+
+- Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is.
+- Log lines are not copied into the trace.
+- A span never has the query string, a header other than a valid correlation ID, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
+- A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace.
+
+### Not included in telemetry
+
+| Not included | Why |
+|---|---|
+| `https://`, credentials or other headers for the collector | A collector next to the service can add them. TLS normally brings in a crate that compiles C. |
+| A `/metrics` endpoint | It would need a second port or be open to every client, and traces would still need OTLP |
+| Settings for sampling, intervals and queue sizes | Every request is recorded, and a collector can sample |
+| Exported logs | They are on stdout, where platforms already collect them |
 
 ## Error responses
 
@@ -464,6 +536,7 @@ Compose itself rejects some invalid values of `HTTP_PORT`. `make up` then prints
 - **`HTTP_HOST`** is always `0.0.0.0` in the container, whatever `.env` says.
 - **`HTTP_PORT`** is the port both in the container and on your machine. It is published only on `127.0.0.1`, so your network cannot reach it.
 - **Security**: it has a read-only filesystem, no capabilities, no privilege escalation and no bind mounts.
+- **`OTEL_EXPORTER_OTLP_ENDPOINT`** must be an address that the container can reach. There, `127.0.0.1` is the container itself.
 - **Stopping**: it has 30 seconds (`stop_grace_period`) before Docker kills it. Raise this if `HTTP_SHUTDOWN_DELAY_MS` plus `HTTP_SHUTDOWN_TIMEOUT_MS` comes close to it. See [choosing the shutdown timeout](#choosing-the-shutdown-timeout).
 
 Use the `make` commands rather than `docker compose` directly, which would read `.env` by its own rules.
