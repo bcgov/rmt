@@ -110,7 +110,8 @@ impl Drop for AttemptSpan {
         let span = self.context.span();
         let status_error = self
             .status
-            .filter(|status| status.is_client_error() || status.is_server_error())
+            // Also above 599, which HTTP does not define. RFC 9110 has it treated like a 5xx.
+            .filter(|status| status.as_u16() >= 400)
             .map(|status| status.as_str().to_owned());
         if let Some(error) = self.failure.map(str::to_owned).or(status_error) {
             // Without a description, because the text of an error may hold secrets.

@@ -440,7 +440,7 @@ With [telemetry](#telemetry) on, every [attempt](GLOSSARY.md) of a [call to an u
 | Outcome | `error.type` | Span status |
 |---|---|---|
 | A whole response with a status below 400 | Absent | Unset |
-| A whole response with a 4xx or 5xx status | The status, such as `404` | Error |
+| A whole response with a status of 400 or above, including one over 599 | The status, such as `404` | Error |
 | The connection, attempt or call timeout expired | `timeout` | Error |
 | A connection that cannot be opened, or that is closed or reset | `connection_error` | Error |
 | A response body over the limit | `response_body_too_large` | Error |
@@ -603,7 +603,8 @@ So that the logs and spans of an upstream connect to those of the service, each 
 | `traceparent` | The trace ID, the ID of the attempt's own [span](#spans-of-calls-to-upstreams) and whether the trace is sampled | With [telemetry](#telemetry) on |
 | `tracestate` | What was kept of the caller's [`tracestate`](#trace-context) | With `traceparent`, if there is something to say |
 
-- When the client sends one of these, it replaces one of the same name that the handler added. Otherwise the handler's is sent as it is.
+- When the client sends `X-Correlation-ID` or `traceparent`, it replaces one that the handler added. Otherwise the handler's is sent as it is.
+- `traceparent` and `tracestate` go together: a client that sends `traceparent` also removes the handler's `tracestate`, even if it has none to send in its place.
 - The service's own request ID is never sent: see [ADR 0002](docs/adr/0002-request-and-correlation-ids.md).
 - If the caller is [not sampled](#trace-context), no span of the call is exported, and `traceparent` says that it is not sampled.
 - A call from a [health check](#health-checks) sends only `X-Correlation-ID`.

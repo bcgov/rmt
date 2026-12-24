@@ -3443,6 +3443,8 @@ mod tests {
         let half = "HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nsecret";
         let large = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n";
         let not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        // Not a status that HTTP defines. RFC 9110 has it treated like a 5xx.
+        let invalid = "HTTP/1.1 600 Unknown\r\ncontent-length: 0\r\n\r\n";
 
         for (limits, scheme, address, error, status) in [
             (
@@ -3490,6 +3492,13 @@ mod tests {
                 raw_upstream(not_found, Then::Close).await,
                 "404",
                 Some("404"),
+            ),
+            (
+                UNREACHED_LIMITS,
+                "http",
+                raw_upstream(invalid, Then::Close).await,
+                "600",
+                Some("600"),
             ),
         ] {
             let url = format!("{scheme}://{address}/?key=secret");
