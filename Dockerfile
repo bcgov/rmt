@@ -7,6 +7,7 @@ ENV RUSTUP_TOOLCHAIN=$RUST_VERSION
 # These names also exist where the compiler is native.
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+# Keep the architectures in step with Makefile.
 ARG BUILDARCH TARGETARCH
 RUN set -e; \
     case "$TARGETARCH" in \

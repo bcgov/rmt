@@ -6,8 +6,9 @@ CARGO_DENY_VERSION := 0.22.3
 # The image is named after the package, so renaming the template renames it too. Docker allows
 # only lower case.
 IMAGE := $(shell sed -n 's/^name = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1 | tr '[:upper:]' '[:lower:]')
-# Builds for this machine if empty. Otherwise linux/amd64 or linux/arm64.
-PLATFORM ?=
+# Builds for this machine if empty. Otherwise linux/amd64 or linux/arm64, from the command line only:
+# the environment could hold a PLATFORM meant for another tool.
+PLATFORM :=
 # An image for a named platform gets its own tag and ID file, such as rmt:arm64, so that it never
 # replaces the one for this machine.
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
@@ -37,6 +38,7 @@ deny:
 check: lint test deny
 
 # --pull gets the current base images, with their security fixes.
+# Keep the platforms in step with Dockerfile.
 docker-build:
 	@case "$(PLATFORM)" in \
 		""|linux/amd64|linux/arm64) ;; \
