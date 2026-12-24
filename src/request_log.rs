@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     error::{self, Error},
     logging::{self, RequestIds},
-    telemetry::RequestTrace,
+    telemetry::{Metrics, RequestTelemetry},
 };
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -27,8 +27,8 @@ pub struct Quiet;
 
 /// Logs one line per request, once its response is ready to send. Adds the request's IDs to
 /// every line written during it, and to the response. If telemetry is on, also gives the request
-/// its span.
-pub async fn log_request(request: Request, next: Next) -> Response {
+/// its span, and measures it with `metrics`.
+pub async fn log_request(metrics: Option<Metrics>, request: Request, next: Next) -> Response {
     let ids = RequestIds {
         // An incoming request ID is ignored: see ADR 0002.
         request_id: generate_id(),
@@ -39,10 +39,10 @@ pub async fn log_request(request: Request, next: Next) -> Response {
         correlation_id,
     } = ids.clone();
     let span = logging::request_span(ids.clone());
-    let trace = RequestTrace::start(&span, &request, &ids);
+    let telemetry = RequestTelemetry::start(&span, &request, &ids, metrics.as_ref());
 
     let mut response = async {
-        let mut line = RequestLine::start(&request, trace);
+        let mut line = RequestLine::start(&request, telemetry);
         // The panic itself is logged by `logging::report_panics`.
         let mut response = AssertUnwindSafe(next.run(request))
             .catch_unwind()
@@ -86,7 +86,7 @@ fn header_value(id: &str) -> HeaderValue {
     HeaderValue::from_str(id).expect("an ID should contain only characters allowed in a header")
 }
 
-/// Logs the request and ends its trace span when dropped, because a request whose client
+/// Logs the request, and records it for telemetry, when dropped, because a request whose client
 /// disconnects never finishes: the server drops it.
 struct RequestLine {
     method: Method,
@@ -100,11 +100,11 @@ struct RequestLine {
     expected: bool,
     /// What went wrong, if it is the fault of the service.
     error: Option<String>,
-    trace: RequestTrace,
+    telemetry: RequestTelemetry,
 }
 
 impl RequestLine {
-    fn start(request: &Request, trace: RequestTrace) -> Self {
+    fn start(request: &Request, telemetry: RequestTelemetry) -> Self {
         Self {
             method: request.method().clone(),
             // Without the query string, which may hold secrets.
@@ -114,21 +114,23 @@ impl RequestLine {
             quiet: false,
             expected: false,
             error: None,
-            trace,
+            telemetry,
         }
     }
 }
 
 impl Drop for RequestLine {
     fn drop(&mut self) {
-        self.trace.end(self.status);
+        // The same for the line and the metric.
+        let duration = self.started.elapsed();
+        self.telemetry.end(self.status, duration);
         let Self {
             method,
             path,
             error,
             ..
         } = self;
-        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let duration_ms = duration.as_millis() as u64;
         let status = self.status.map(|status| status.as_u16());
         match status {
             None => tracing::warn!(%method, path, duration_ms, "request"),

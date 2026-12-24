@@ -22,6 +22,7 @@ use std::{
 use collector::{Collector, attribute};
 use common::{SERVICE, log_lines};
 use http::{GET_ROOT, assert_greeting, send};
+use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, metric};
 use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use serde_json::Value;
 use uuid::Uuid;
@@ -645,9 +646,68 @@ fn a_request_arrives_at_the_collector_as_a_span_of_this_service() {
         assert_eq!(span.name, "GET /");
         assert_eq!(span.kind(), SpanKind::Server);
     }
-    for export in collector.exports() {
-        assert_eq!(export.path, "/v1/traces");
-    }
+}
+
+#[test]
+fn a_request_arrives_at_the_collector_in_the_duration_histogram() {
+    let collector = Collector::start();
+
+    serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
+
+    let identity = |attributes: &[_]| {
+        ["service.name", "service.version", "service.instance.id"]
+            .map(|key| attribute(attributes, key).unwrap())
+    };
+    let metric_sender = collector.resource_metrics().remove(0).resource.unwrap();
+    let span_sender = collector.resource_spans().remove(0).resource.unwrap();
+    assert_eq!(
+        identity(&metric_sender.attributes),
+        identity(&span_sender.attributes)
+    );
+
+    let metrics = collector.metrics();
+    assert_eq!(metrics.len(), 1, "{metrics:?}");
+    assert_eq!(metrics[0].name, "http.server.request.duration");
+    assert_eq!(metrics[0].unit, "s");
+    let Some(metric::Data::Histogram(histogram)) = &metrics[0].data else {
+        panic!("{metrics:?}");
+    };
+    assert_eq!(
+        histogram.aggregation_temporality(),
+        AggregationTemporality::Cumulative
+    );
+    let [point] = &histogram.data_points[..] else {
+        panic!("{histogram:?}");
+    };
+    assert_eq!(point.count, 1);
+    // In seconds, so a request that takes milliseconds is far below one.
+    assert!(point.sum.unwrap() < 1.0, "{point:?}");
+    assert_eq!(
+        point.explicit_bounds,
+        [
+            0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0
+        ]
+    );
+    let mut labels: Vec<_> = point
+        .attributes
+        .iter()
+        .map(|label| {
+            (
+                &*label.key,
+                attribute(&point.attributes, &label.key).unwrap(),
+            )
+        })
+        .collect();
+    labels.sort_unstable();
+    assert_eq!(
+        labels,
+        [
+            ("http.request.method", "GET".to_owned()),
+            ("http.response.status_code", "200".to_owned()),
+            ("http.route", "/".to_owned()),
+            ("url.scheme", "http".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -691,20 +751,26 @@ fn an_invalid_endpoint_is_logged_without_its_value() {
 }
 
 #[test]
-fn spans_go_below_the_path_of_the_endpoint() {
-    for (path, expected) in [
-        ("/", "/v1/traces"),
-        ("/some/path", "/some/path/v1/traces"),
-        ("/some/path/", "/some/path/v1/traces"),
+fn exports_go_below_the_path_of_the_endpoint() {
+    for (path, prefix) in [
+        ("/", ""),
+        ("/some/path", "/some/path"),
+        ("/some/path/", "/some/path"),
     ] {
         let collector = Collector::start();
         let endpoint = collector.endpoint() + path;
 
         serve_and_stop(&[(ENDPOINT, &endpoint)], &[GET_ROOT]);
 
-        let exports = collector.exports();
-        assert_eq!(exports.len(), 1, "{path}");
-        assert_eq!(exports[0].path, expected);
+        let mut paths: Vec<_> = collector.exports().into_iter().map(|e| e.path).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                format!("{prefix}/v1/metrics"),
+                format!("{prefix}/v1/traces")
+            ]
+        );
     }
 }
 
@@ -729,6 +795,10 @@ fn other_telemetry_and_proxy_variables_have_no_effect() {
             ("OTEL_TRACES_SAMPLER", "always_off"),
             ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "0"),
             ("OTEL_BSP_MAX_QUEUE_SIZE", "0"),
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", nowhere),
+            ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "1"),
             ("OTEL_SERVICE_NAME", "other"),
             (
                 "OTEL_RESOURCE_ATTRIBUTES",
@@ -747,12 +817,26 @@ fn other_telemetry_and_proxy_variables_have_no_effect() {
     assert_eq!(attribute(&spans[0].attributes, "url.path").unwrap(), "/");
     let resource = collector.resource_spans().remove(0).resource.unwrap();
     assert!(!format!("{resource:?}").contains("other"), "{resource:?}");
-    let head = collector.exports().remove(0).head.to_lowercase();
-    assert!(!head.contains("marker"), "{head}");
-    assert!(
-        head.contains("content-type: application/x-protobuf\r\n"),
-        "{head}"
+    let resource = collector.resource_metrics().remove(0).resource.unwrap();
+    assert!(!format!("{resource:?}").contains("other"), "{resource:?}");
+    let Some(metric::Data::Histogram(histogram)) = collector.metrics().remove(0).data else {
+        panic!("the duration should be a histogram");
+    };
+    assert_eq!(
+        histogram.aggregation_temporality(),
+        AggregationTemporality::Cumulative
     );
+    let exports = collector.exports();
+    // One for each signal, although the variables ask for metrics every millisecond.
+    assert_eq!(exports.len(), 2);
+    for export in exports {
+        let head = export.head.to_lowercase();
+        assert!(!head.contains("marker"), "{head}");
+        assert!(
+            head.contains("content-type: application/x-protobuf\r\n"),
+            "{head}"
+        );
+    }
 }
 
 /// The tests in `src/main.rs` cover a handler that fails or logs, which no route of the program
@@ -796,7 +880,9 @@ fn query_headers_body_and_client_do_not_reach_the_collector() {
             let text = String::from_utf8_lossy(part);
             assert!(!text.contains("marker"), "{text}");
         }
-        assert!(String::from_utf8_lossy(&export.body).contains("checkout-42"));
+        // Only the span has the IDs: they would give every request its own time series.
+        let has_id = String::from_utf8_lossy(&export.body).contains("checkout-42");
+        assert_eq!(has_id, export.path == "/v1/traces", "{}", export.path);
     }
 }
 
@@ -907,4 +993,23 @@ fn a_second_signal_stops_the_service_while_the_collector_stalls() {
             "shutdown interrupted"
         ]
     );
+}
+
+/// Without a flush, nothing may wait for the collector.
+#[test]
+fn a_stalled_collector_does_not_delay_the_exit_after_the_shutdown_timeout() {
+    let (_listener, endpoint) = stalled_collector();
+    let variables = [(ENDPOINT, &*endpoint), ("HTTP_SHUTDOWN_TIMEOUT_MS", "300")];
+    let (address, running) = start(&variables);
+    // Something to send.
+    send(address, GET_ROOT).unwrap();
+    let _unfinished = send_unfinished_request(address);
+
+    let started = Instant::now();
+    running.signal("TERM");
+
+    let (code, lines) = running.wait_for_exit();
+    assert_eq!(code, Some(1), "{lines:?}");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(1300), "{elapsed:?}");
 }

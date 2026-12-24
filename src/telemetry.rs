@@ -1,8 +1,8 @@
-//! Traces, pushed to an OpenTelemetry collector over OTLP: see ADR 0004.
+//! Traces and metrics, pushed to an OpenTelemetry collector over OTLP: see ADR 0004.
 //!
 //! Handlers need nothing from here: spans that they create with `tracing` are exported too.
 
-use std::{thread, time::Duration};
+use std::{mem::ManuallyDrop, thread, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -17,12 +17,16 @@ use hyper_util::{
 };
 use opentelemetry::{
     Context, KeyValue,
+    metrics::{Histogram, MeterProvider},
     trace::{Status, TraceContextExt, TracerProvider},
 };
 use opentelemetry_http::{HttpClient, HttpError};
-use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
+use opentelemetry_otlp::{
+    MetricExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
+};
 use opentelemetry_sdk::{
     Resource,
+    metrics::{PeriodicReader, SdkMeterProvider, Temporality},
     resource::TelemetryResourceDetector,
     trace::{
         BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracer, SdkTracerProvider, SpanLimits,
@@ -46,6 +50,12 @@ pub const FLUSH_LIMIT: Duration = Duration::from_secs(5);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a span waits for others to be sent with it.
 const EXPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often metrics are sent. OpenTelemetry's default.
+const METRIC_INTERVAL: Duration = Duration::from_secs(60);
+/// The bucket boundaries that OpenTelemetry recommends for the duration of requests, in seconds.
+const DURATION_BOUNDARIES: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
 /// How many spans can wait. More are dropped.
 const QUEUE_SIZE: usize = 2048;
 /// The most spans in one export.
@@ -56,9 +66,12 @@ const RESPONSE_LIMIT: usize = 64 * 1024;
 /// that wait while the collector is down.
 const TEXT_LIMIT: usize = 1024;
 
-/// The running export of traces.
+/// The running export of traces and metrics.
 pub struct Telemetry {
-    provider: SdkTracerProvider,
+    traces: SdkTracerProvider,
+    /// Dropping the last handle sends what waits and blocks for up to 5 seconds, which would
+    /// delay an exit that does not flush. So only [`Telemetry::flush`] drops it.
+    metrics: ManuallyDrop<SdkMeterProvider>,
 }
 
 impl Telemetry {
@@ -81,7 +94,8 @@ impl Telemetry {
             .with_max_export_batch_size(BATCH_SIZE)
             .with_scheduled_delay(EXPORT_INTERVAL)
             .build();
-        let provider = SdkTracerProvider::builder()
+        let resource = service();
+        let traces = SdkTracerProvider::builder()
             .with_span_processor(
                 BatchSpanProcessor::builder(exporter)
                     .with_batch_config(batches)
@@ -89,25 +103,84 @@ impl Telemetry {
             )
             .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
             .with_span_limits(SpanLimits::default())
-            .with_resource(service())
+            .with_resource(resource.clone())
             .build();
-        Self { provider }
+
+        let exporter = MetricExporter::builder()
+            .with_http()
+            .with_http_client(ExportClient::new())
+            .with_endpoint(metrics_url(endpoint))
+            .with_protocol(Protocol::HttpBinary)
+            .with_timeout(EXPORT_TIMEOUT)
+            // Totals since the start, so that a lost export loses no requests.
+            .with_temporality(Temporality::Cumulative)
+            .build()
+            .unwrap_or_else(|_| panic!("a valid endpoint should be enough for the exporter"));
+        let reader = PeriodicReader::builder(exporter)
+            .with_interval(METRIC_INTERVAL)
+            .build();
+        let metrics = SdkMeterProvider::builder()
+            .with_reader(reader)
+            .with_resource(resource)
+            .build();
+        Self {
+            traces,
+            metrics: ManuallyDrop::new(metrics),
+        }
     }
 
     pub fn tracer(&self) -> SdkTracer {
-        self.provider.tracer(env!("CARGO_PKG_NAME"))
+        self.traces.tracer(env!("CARGO_PKG_NAME"))
     }
 
-    /// Sends the spans that still wait, and stops. Gives up after `limit`.
+    pub fn metrics(&self) -> Metrics {
+        Metrics::new(&*self.metrics)
+    }
+
+    /// Sends the spans and metrics that still wait, both at once, and stops. Gives up after
+    /// `limit`.
     pub async fn flush(self, limit: Duration) {
-        let (done, flushed) = oneshot::channel();
-        // The library blocks its caller. Not `spawn_blocking`, because dropping a runtime waits
-        // for that, and a collector can stall for longer than the limit.
-        thread::spawn(move || {
-            let _ = self.provider.shutdown_with_timeout(limit);
-            let _ = done.send(());
-        });
-        let _ = tokio::time::timeout(limit, flushed).await;
+        let Self { traces, metrics } = self;
+        let metrics = ManuallyDrop::into_inner(metrics);
+        let traces = on_thread(move || drop(traces.shutdown_with_timeout(limit)));
+        let metrics = on_thread(move || drop(metrics.shutdown_with_timeout(limit)));
+        let both = async {
+            let _ = traces.await;
+            let _ = metrics.await;
+        };
+        let _ = tokio::time::timeout(limit, both).await;
+    }
+}
+
+/// Runs `call`, which blocks, on a new thread. The result arrives when it returns.
+///
+/// Not `spawn_blocking`, because dropping a runtime waits for that, and a collector can stall for
+/// longer than the shutdown allows.
+fn on_thread(call: impl FnOnce() + Send + 'static) -> oneshot::Receiver<()> {
+    let (done, returned) = oneshot::channel();
+    thread::spawn(move || {
+        call();
+        let _ = done.send(());
+    });
+    returned
+}
+
+/// What requests are measured with.
+#[derive(Clone)]
+pub struct Metrics {
+    duration: Histogram<f64>,
+}
+
+impl Metrics {
+    pub fn new(provider: &impl MeterProvider) -> Self {
+        let duration = provider
+            .meter(env!("CARGO_PKG_NAME"))
+            .f64_histogram("http.server.request.duration")
+            .with_unit("s")
+            .with_description("Duration of HTTP server requests.")
+            .with_boundaries(DURATION_BOUNDARIES.to_vec())
+            .build();
+        Self { duration }
     }
 }
 
@@ -115,6 +188,12 @@ impl Telemetry {
 pub fn traces_url(endpoint: &str) -> String {
     let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
     format!("{endpoint}/v1/traces")
+}
+
+/// Where metrics go, for the collector at `endpoint`.
+pub fn metrics_url(endpoint: &str) -> String {
+    let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
+    format!("{endpoint}/v1/metrics")
 }
 
 /// The identity of this process.
@@ -203,70 +282,102 @@ where
         }))
 }
 
-/// The server span of a request. Does nothing if telemetry is off or for a health check.
-pub struct RequestTrace(Context);
+/// The server span of a request and its measurement. Does nothing for a health check.
+pub struct RequestTelemetry {
+    /// Has the span, which records nothing if telemetry is off.
+    context: Context,
+    /// The histogram and the labels that are known from the start. `None` if telemetry is off.
+    duration: Option<(Histogram<f64>, Vec<KeyValue>)>,
+}
 
-impl RequestTrace {
+impl RequestTelemetry {
     /// `span` must be new, and every other span of the request must be inside it.
-    pub fn start(span: &Span, request: &Request, ids: &RequestIds) -> Self {
-        // The route's pattern, because the real path would give every order its own span name.
+    pub fn start(
+        span: &Span,
+        request: &Request,
+        ids: &RequestIds,
+        metrics: Option<&Metrics>,
+    ) -> Self {
+        // The route's pattern, because the real path would give every order its own span name
+        // and time series.
         let route = request.extensions().get::<MatchedPath>();
         let route = route.map(MatchedPath::as_str);
         if route.is_some_and(health::is_check) {
             // Also applies to every span inside it. Fails only if telemetry is off.
             let _ = span.set_parent(Context::new().with_telemetry_suppressed());
-        }
-        let context = span.context();
-        if !context.span().is_recording() {
-            return Self(context);
+            return Self {
+                context: span.context(),
+                duration: None,
+            };
         }
 
         let method = known_method(request.method());
-        let mut name = method.unwrap_or("HTTP").to_owned();
-        let mut attributes = vec![
+        // What the span and the metric share.
+        let mut shared = vec![
             KeyValue::new("http.request.method", method.unwrap_or("_OTHER")),
             KeyValue::new("url.scheme", "http"),
-            // Without the query string, which may hold secrets.
-            KeyValue::new("url.path", cut_off(request.uri().path())),
-            KeyValue::new("request_id", ids.request_id.clone()),
-            KeyValue::new("correlation_id", ids.correlation_id.clone()),
         ];
         if let Some(route) = route {
-            name = format!("{name} {route}");
-            attributes.push(KeyValue::new("http.route", route.to_owned()));
+            shared.push(KeyValue::new("http.route", route.to_owned()));
         }
-        if method.is_none() {
-            let original = cut_off(request.method().as_str());
-            attributes.push(KeyValue::new("http.request.method_original", original));
+        let context = span.context();
+        if context.span().is_recording() {
+            let mut name = method.unwrap_or("HTTP").to_owned();
+            if let Some(route) = route {
+                name = format!("{name} {route}");
+            }
+            let mut attributes = shared.clone();
+            attributes.extend([
+                // Without the query string, which may hold secrets.
+                KeyValue::new("url.path", cut_off(request.uri().path())),
+                KeyValue::new("request_id", ids.request_id.clone()),
+                KeyValue::new("correlation_id", ids.correlation_id.clone()),
+            ]);
+            if method.is_none() {
+                let original = cut_off(request.method().as_str());
+                attributes.push(KeyValue::new("http.request.method_original", original));
+            }
+            if let Some(version) = protocol_version(request.version()) {
+                attributes.push(KeyValue::new("network.protocol.version", version));
+            }
+            context.span().update_name(name);
+            context.span().set_attributes(attributes);
         }
-        if let Some(version) = protocol_version(request.version()) {
-            attributes.push(KeyValue::new("network.protocol.version", version));
-        }
-        context.span().update_name(name);
-        context.span().set_attributes(attributes);
-        Self(context)
+        let duration = metrics.map(|metrics| (metrics.duration.clone(), shared));
+        Self { context, duration }
     }
 
-    /// Ends the span now, although tasks that the handler has started can still hold it.
+    /// Records the request, and ends the span now, although tasks that the handler has started
+    /// can still hold it.
     ///
     /// `status` is `None` if the request was cancelled before its response was ready.
-    pub fn end(&self, status: Option<StatusCode>) {
-        let span = self.0.span();
+    pub fn end(&mut self, status: Option<StatusCode>, duration: Duration) {
+        let span = self.context.span();
         let error = match status {
             None => Some("cancelled".to_owned()),
             Some(status) if status.is_server_error() => Some(status.as_str().to_owned()),
             Some(_) => None,
         };
-        if let Some(status) = status {
-            let status = i64::from(status.as_u16());
-            span.set_attribute(KeyValue::new("http.response.status_code", status));
-        }
-        if let Some(error) = error {
-            span.set_attribute(KeyValue::new("error.type", error));
+        if error.is_some() {
             // Without a description, because the text of an error may hold secrets.
             span.set_status(Status::error(""));
         }
+        let status = status.map(|status| i64::from(status.as_u16()));
+        let outcome: Vec<_> = [
+            status.map(|status| KeyValue::new("http.response.status_code", status)),
+            error.map(|error| KeyValue::new("error.type", error)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for attribute in &outcome {
+            span.set_attribute(attribute.clone());
+        }
         span.end();
+        if let Some((histogram, mut labels)) = self.duration.take() {
+            labels.extend(outcome);
+            histogram.record(duration.as_secs_f64(), &labels);
+        }
     }
 }
 

@@ -232,7 +232,7 @@ fn parse_endpoint(value: &str) -> Option<String> {
         return None;
     }
     // What the exporter will use, because a URL has a maximum length.
-    telemetry::traces_url(value).parse::<Uri>().ok()?;
+    telemetry::metrics_url(value).parse::<Uri>().ok()?;
     let authority = rest.split('/').next()?;
     let (host, port) = match authority.strip_prefix('[') {
         Some(rest) => {
