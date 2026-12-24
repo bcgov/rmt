@@ -533,7 +533,7 @@ async fn greeting() -> Result<String, Error> {
 }
 ```
 
-The client learns nothing about the cause of a 500, 502 or 504, which is in the `error` field of the [request line](#request-lines). For a call to an upstream that was retried, it is also in the [warning](#retries).
+The client learns nothing about the cause of a 500, 502 or 504, which is in the `error` field of the [request line](#request-lines). If a call to an upstream got no response after a retry, its [warning](#retries) has the cause too.
 
 A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, also gets this format, and keeps its other headers. Prefer `Error`, and add a variant when a route needs another status: it records the cause, while the request line of a bare 500 has no `error` field.
 
@@ -642,7 +642,9 @@ The library may also send a request again by itself: if a reused connection turn
 | The connection, attempt or call timeout expired | 504 |
 | Any other, such as a refused connection, a body over the limit or a status that `require_success` rejects | 502 |
 
-The cause is never in the response. It is in `error` of the [request line](#request-lines), and in that of the warning for a call that was [retried](#retries):
+The cause is never in the response. It is in `error` of the [request line](#request-lines). If a call that was [retried](#retries) got no response, the `error` of its warning has the cause too. A status that `require_success` rejects is a response, so the warning has only its `status`.
+
+The cause looks like this:
 
 ```text
 call to 127.0.0.1:9000 failed: the attempt timed out
