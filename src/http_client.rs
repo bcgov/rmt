@@ -207,7 +207,7 @@ impl Request {
             .unwrap_or_else(|_| Err(Failure::timed_out(&failed, "the call")));
         // Only the call timeout leaves an attempt in progress.
         if let Some(span) = log.progress.span.take() {
-            span.finish(Some("timeout"));
+            span.finish(result.as_ref().err().map(|failure| failure.error_type));
         }
         log.outcome = Some(match &result {
             Ok((status, ..)) => Ok(*status),
@@ -499,7 +499,7 @@ async fn attempt(
     };
 
     let mut response = client.execute(request).await.map_err(library_error)?;
-    span.response(response.status(), response.version());
+    span.record_response(response.status(), response.version());
     *asked_for = RetryAfter::of(response.headers());
     // The length of the body that follows, so 0 for HEAD, whatever its header says.
     if response

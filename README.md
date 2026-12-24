@@ -424,7 +424,7 @@ let order = load_order(id).instrument(span).await?;
 
 #### Spans of calls to upstreams
 
-Every [attempt](GLOSSARY.md) of a [call to an upstream](#http-client) has one client span, so a call that is [retried](#retries) has several. It is named by the method, such as `GET`, and its names and attributes follow OpenTelemetry's HTTP conventions. It ends when the whole response body has arrived, or when the attempt fails.
+With [telemetry](#telemetry) on, every [attempt](GLOSSARY.md) of a [call to an upstream](#http-client) has one client span, so a call that is [retried](#retries) has several. As for server spans, none is exported for a [health check](#health-checks) or a caller that is [not sampled](#trace-context). It is named by the method, such as `GET`, and its names and attributes follow OpenTelemetry's HTTP conventions. It ends when the whole response body has arrived, or when the attempt fails.
 
 | Attribute | Value |
 |---|---|
@@ -601,9 +601,9 @@ So that the logs and spans of an upstream connect to those of the service, each 
 |---|---|---|
 | `X-Correlation-ID` | The [correlation ID](#request-and-correlation-ids) of the request | By a call made within a request |
 | `traceparent` | The trace ID, the ID of the attempt's own [span](#spans-of-calls-to-upstreams) and whether the trace is sampled | With [telemetry](#telemetry) on |
-| `tracestate` | What the caller's [`tracestate`](#trace-context) had | With `traceparent`, if there is something to say |
+| `tracestate` | What was kept of the caller's [`tracestate`](#trace-context) | With `traceparent`, if there is something to say |
 
-- They replace headers of the same names that the handler added.
+- When the client sends one of these, it replaces one of the same name that the handler added. Otherwise the handler's is sent as it is.
 - The service's own request ID is never sent: see [ADR 0002](docs/adr/0002-request-and-correlation-ids.md).
 - If the caller is [not sampled](#trace-context), no span of the call is exported, and `traceparent` says that it is not sampled.
 - A call from a [health check](#health-checks) sends only `X-Correlation-ID`.

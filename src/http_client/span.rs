@@ -88,7 +88,7 @@ impl AttemptSpan {
     }
 
     /// Records what the headers of the response say.
-    pub fn response(&mut self, status: StatusCode, version: Version) {
+    pub fn record_response(&mut self, status: StatusCode, version: Version) {
         self.status = Some(status);
         let span = self.context.span();
         let status = i64::from(status.as_u16());
