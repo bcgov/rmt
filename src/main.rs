@@ -3057,6 +3057,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_after_counts_although_the_body_that_follows_it_is_lost() {
+        let _logs = Logs::capture(Level::INFO);
+        let cut_off =
+            "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 20\r\n\r\nhalf";
+
+        for then in [Then::Close, Then::Stall] {
+            let answers = vec![(cut_off.to_owned(), then), (OK.to_owned(), Then::Close)];
+            let (upstream, _) = raw_upstream_in_turn(answers).await;
+            let limits = Limits {
+                attempt_timeout: Duration::from_millis(500),
+                ..UNREACHED_LIMITS
+            };
+            let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+
+            let start = Instant::now();
+            let response = send(router, request("GET", "/any")).await;
+
+            assert_eq!(response.status(), 200, "{then:?}");
+            // A stalled body has used up the attempt timeout before the wait starts.
+            let least = match then {
+                Then::Stall => Duration::from_millis(1500),
+                _ => Duration::from_secs(1),
+            };
+            let took = start.elapsed();
+            assert!(took >= least, "{then:?}: {took:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_invalid_or_past_retry_after_does_not_delay_a_retry() {
         let _logs = Logs::capture(Level::INFO);
 
@@ -3092,15 +3121,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_call_timeout_cuts_the_last_attempt_short() {
-        let unavailable =
-            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
         let answers = vec![
-            (unavailable.to_owned(), Then::Close),
+            (UNAVAILABLE.to_owned(), Then::Close),
             (String::new(), Then::Stall),
         ];
         let (upstream, connections) = raw_upstream_in_turn(answers).await;
         let limits = Limits {
-            call_timeout: Duration::from_millis(500),
+            call_timeout: Duration::from_secs(1),
             ..UNREACHED_LIMITS
         };
 
@@ -3110,7 +3137,7 @@ mod tests {
 
         assert_eq!(connections.load(Ordering::SeqCst), 2);
         let took = start.elapsed();
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
     }
 
     /// The lines at `WARN`, after checking that no line of any level has anything secret.
@@ -3191,10 +3218,8 @@ mod tests {
     #[tokio::test]
     async fn a_retried_call_that_is_cancelled_still_logs_its_warning() {
         let logs = Logs::capture(Level::TRACE);
-        let unavailable =
-            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
         let answers = vec![
-            (unavailable.to_owned(), Then::Close),
+            (UNAVAILABLE.to_owned(), Then::Close),
             (String::new(), Then::Stall),
         ];
         let (upstream, _) = raw_upstream_in_turn(answers).await;
@@ -3202,7 +3227,7 @@ mod tests {
         let client = Client::new(UNREACHED_LIMITS);
         let calling = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
         // The request times out long before the call would.
-        let request_timeout = Duration::from_millis(500);
+        let request_timeout = Duration::from_secs(1);
         let router = with_middleware(
             request_timeout,
             LARGE,
@@ -3400,6 +3425,8 @@ mod tests {
         }
     }
 
+    const UNAVAILABLE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
 
     #[tokio::test]
@@ -3415,13 +3442,18 @@ mod tests {
             // Silent, and stalled after the headers.
             ("", Then::Stall),
             (cut_off, Then::Stall),
+            // Whatever the status of the response that was lost.
+            (
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 20\r\n\r\nhalf",
+                Then::Close,
+            ),
         ];
 
         for (answer, then) in failures {
             let answers = vec![(answer.to_owned(), then), (OK.to_owned(), Then::Close)];
             let (upstream, connections) = raw_upstream_in_turn(answers).await;
             let limits = Limits {
-                attempt_timeout: SHORT * 4,
+                attempt_timeout: Duration::from_millis(500),
                 ..UNREACHED_LIMITS
             };
             let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
@@ -3447,6 +3479,7 @@ mod tests {
             "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\n",
             "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nb\r\nhello world\r\n",
             "nonsense\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
         ] {
             let answers = vec![(answer.to_owned(), Then::Stall)];
             let (upstream, connections) = raw_upstream_in_turn(answers).await;

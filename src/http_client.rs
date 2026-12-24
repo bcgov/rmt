@@ -148,57 +148,22 @@ impl Request {
         }
 
         let repeatable = safe_to_repeat || is_repeatable(request.method());
-
-        let started = Instant::now();
         let mut log = RetryLog {
             upstream: &upstream,
             attempts: 1,
             outcome: None,
         };
-        let calling = async {
-            loop {
-                let request = request
-                    .try_clone()
-                    .expect("a body of bytes can be sent again");
-                let result = timeout(
-                    limits.attempt_timeout,
-                    attempt(&client, request, limits.response_body, &failed),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Failure {
-                        error: CallError::Timeout(format!("{failed}: the attempt timed out")),
-                        transient: true,
-                    })
-                });
-                let transient = match &result {
-                    Ok((status, ..)) => is_transient(*status),
-                    Err(failure) => failure.transient,
-                };
-                if !transient || !repeatable || log.attempts >= limits.attempts {
-                    return result;
-                }
-                let asked_for = match &result {
-                    Ok((_, headers, _)) => retry_after(headers),
-                    Err(_) => None,
-                };
-                let wait = random_wait(log.attempts).max(asked_for.unwrap_or_default());
-                // An attempt that the wait leaves no time for would only replace this result.
-                if wait >= limits.call_timeout.saturating_sub(started.elapsed()) {
-                    return result;
-                }
-                sleep(wait).await;
-                log.attempts += 1;
-            }
-        };
+        let calling = attempts(
+            &client,
+            &request,
+            limits,
+            repeatable,
+            &failed,
+            &mut log.attempts,
+        );
         let result = timeout(limits.call_timeout, calling)
             .await
-            .unwrap_or_else(|_| {
-                Err(Failure {
-                    error: CallError::Timeout(format!("{failed}: the call timed out")),
-                    transient: true,
-                })
-            });
+            .unwrap_or_else(|_| Err(Failure::timed_out(&failed, "the call")));
         log.outcome = Some(match &result {
             Ok((status, ..)) => Ok(*status),
             Err(failure) => Err(failure.error.cause().to_owned()),
@@ -247,11 +212,21 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
-/// Why an attempt got no response.
+/// Why an attempt or a call got no response.
 struct Failure {
     error: CallError,
     /// Whether another attempt may get a response.
     transient: bool,
+}
+
+impl Failure {
+    /// `what` is the part of the call whose time limit expired.
+    fn timed_out(failed: &str, what: &str) -> Self {
+        Self {
+            error: CallError::Timeout(format!("{failed}: {what} timed out")),
+            transient: true,
+        }
+    }
 }
 
 /// Whether sending a request twice has the same effect as sending it once. `TRACE` does too, but
@@ -276,6 +251,9 @@ fn is_transient_error(error: &reqwest::Error) -> bool {
             cause
                 .downcast_ref::<hyper::Error>()
                 .is_some_and(hyper::Error::is_parse)
+                || cause
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(is_broken_framing)
                 || matches!(
                     cause.downcast_ref::<rustls::Error>(),
                     Some(
@@ -285,6 +263,17 @@ fn is_transient_error(error: &reqwest::Error) -> bool {
                     )
                 )
         })
+}
+
+/// Whether the library could not make sense of the framing of a body, which it reports as an I/O
+/// error. TLS reports its own errors in the same way, and those are not about framing.
+fn is_broken_framing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+    ) && !error
+        .get_ref()
+        .is_some_and(|wrapped| wrapped.is::<rustls::Error>())
 }
 
 /// An error and everything that caused it, including what an I/O error wraps, which its `source`
@@ -304,7 +293,7 @@ fn causes<'a>(
 }
 
 /// Whether another attempt may get a different status.
-fn is_transient(status: StatusCode) -> bool {
+fn is_transient_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS
@@ -312,6 +301,50 @@ fn is_transient(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+/// Makes the attempts of a call, and returns how the last one ended. `made` counts them, also if
+/// the caller drops this future.
+async fn attempts(
+    client: &reqwest::Client,
+    request: &reqwest::Request,
+    limits: Limits,
+    repeatable: bool,
+    failed: &str,
+    made: &mut u32,
+) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
+    let started = Instant::now();
+    loop {
+        let request = request
+            .try_clone()
+            .expect("a body of bytes can be sent again");
+        // Kept apart from the result, because the body that follows the header can be lost.
+        let mut asked_for = None;
+        let attempt = attempt(
+            client,
+            request,
+            limits.response_body,
+            failed,
+            &mut asked_for,
+        );
+        let result = timeout(limits.attempt_timeout, attempt)
+            .await
+            .unwrap_or_else(|_| Err(Failure::timed_out(failed, "the attempt")));
+        let transient = match &result {
+            Ok((status, ..)) => is_transient_status(*status),
+            Err(failure) => failure.transient,
+        };
+        if !transient || !repeatable || *made >= limits.attempts {
+            return result;
+        }
+        let wait = random_wait(*made).max(asked_for.unwrap_or_default());
+        // An attempt that the wait leaves no time for would only replace this result.
+        if wait >= limits.call_timeout.saturating_sub(started.elapsed()) {
+            return result;
+        }
+        sleep(wait).await;
+        *made += 1;
+    }
 }
 
 /// Logs how a call that needed a retry ended. It does so when dropped, so that a call that is
@@ -348,6 +381,7 @@ async fn attempt(
     request: reqwest::Request,
     body_limit: usize,
     failed: &str,
+    asked_for: &mut Option<Duration>,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
     let library_error = |error: reqwest::Error| {
         // The URL can have a secret in its path or query string.
@@ -365,6 +399,7 @@ async fn attempt(
     };
 
     let mut response = client.execute(request).await.map_err(library_error)?;
+    *asked_for = retry_after(response.headers());
     // The length of the body that follows, so 0 for HEAD, whatever its header says.
     if response
         .content_length()

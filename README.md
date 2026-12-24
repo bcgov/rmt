@@ -563,7 +563,7 @@ async fn stock(client: &Client, base_url: &str) -> Result<Bytes, Error> {
 - Redirects are returned, not followed, so that credentials do not reach an unexpected host.
 - Proxy variables such as `HTTP_PROXY` have no effect.
 - Certificates are always verified, against those that the system trusts. The client has no way to turn this off.
-- **No automated test makes a successful `https://` call or checks that certificates are verified.** Nothing proves that a trusted certificate works, or that an untrusted one is rejected. Only a TLS handshake that stalls is tested. Add these tests before a service relies on `https://`.
+- **No automated test makes a successful `https://` call or checks that certificates are verified.** Nothing proves that a trusted certificate works, or that an untrusted one is rejected and not retried. Only a TLS handshake that stalls is tested. Add these tests before a service relies on `https://`.
 
 ### Limits of a call
 
@@ -589,10 +589,10 @@ A call that fails for a transient reason is tried again, so that a brief fault d
 
 | An attempt ends with | Retried |
 |---|---|
-| A connection that cannot be opened, or that is closed or reset before the whole response arrives | Yes |
-| The connection or attempt timeout | Yes |
+| A connection that cannot be opened, or that is closed or reset before the whole response arrives, whatever status it started with | Yes |
+| The connection or attempt timeout, whatever status the response started with | Yes |
 | Status 429, 502, 503 or 504 | Yes |
-| Any other status, including 500 | No |
+| A whole response with any other status, including 500 | No |
 | A certificate that is not trusted | No |
 | A response body over the limit, or a response that is not valid HTTP | No |
 
@@ -614,7 +614,7 @@ let response = client
 The waits between attempts are random, so that the clients of a struggling upstream do not all return at once:
 
 - Before the first retry, the wait is from 0 up to 100 ms. The upper end doubles for each later retry, and never exceeds 1 second.
-- If a response that is retried has a valid `Retry-After`, in seconds or as a date, the wait is at least that long, also beyond 1 second. An invalid one is ignored.
+- If a response that is retried has a valid `Retry-After`, in seconds or as a date, the wait is at least that long, also beyond 1 second and also if the body that follows is lost. An invalid one is ignored.
 
 The [call timeout](GLOSSARY.md) limits all of it:
 
@@ -642,7 +642,7 @@ The library may also send a request again by itself: if a reused connection turn
 | The connection, attempt or call timeout expired | 504 |
 | Any other, such as a refused connection, a body over the limit or a status that `require_success` rejects | 502 |
 
-The cause is only in `error` of the [request line](#request-lines), never in the response:
+The cause is never in the response. It is in `error` of the [request line](#request-lines), and in that of the warning for a call that was [retried](#retries):
 
 ```text
 call to 127.0.0.1:9000 failed: the attempt timed out
