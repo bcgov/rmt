@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. The ninth is in progress: there is an [HTTP client](#http-client) for calling other services, without retries yet. Later milestones are listed in the [roadmap](#roadmap).
+The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. The ninth is in progress: there is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, but no traces or metrics yet. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -280,6 +280,7 @@ A line can have more fields, also top-level and in `snake_case`:
 | The shutdown timeout expires | `WARN` | `shutdown timed out` | `connections`: how many were cut off |
 | A second signal arrives | `WARN` | `shutdown interrupted` | `signal`, `connections` |
 | Code panics | `ERROR` | `panic` | `error`, `location` |
+| A [call to an upstream](#retries) that was retried ends | `WARN` | `upstream call retried` | `upstream`: its host and port. `attempts`. `status`, or `error` if the call failed |
 | [Exporting telemetry](#when-the-collector-is-unavailable) starts to fail | `WARN` | `telemetry export failed` | `error` |
 | An export succeeds after a failure | `INFO` | `telemetry export recovered` | None |
 | The [flush on shutdown](#graceful-shutdown) fails or runs out of time | `WARN` | `telemetry flush failed` | `error` |
@@ -556,9 +557,9 @@ async fn stock(client: &Client, base_url: &str) -> Result<Bytes, Error> {
 }
 ```
 
-- `send` returns every HTTP status as a normal response, with its `status`, `headers` and whole `body`. `require_success` turns any status but a 2xx into an error.
-- `request` takes any method but `CONNECT`, and `header` and `body` add to a request.
-- Each call makes one [attempt](GLOSSARY.md): nothing is retried yet. The only exception is a reused connection that turns out to be closed before any of the request was sent. The library then opens a new one, which cannot be turned off.
+- `send` returns every HTTP status as a normal response, even after the [retries](#retries) run out, with its `status`, `headers` and whole `body`. `require_success` turns any status but a 2xx into an error.
+- `request` takes any method but `CONNECT`, and `header` and `body` add to a request. `safe_to_repeat` lets it be [retried](#retries).
+- A call makes up to 3 [attempts](GLOSSARY.md): see [retries](#retries).
 - Redirects are returned, not followed, so that credentials do not reach an unexpected host.
 - Proxy variables such as `HTTP_PROXY` have no effect.
 - Certificates are always verified, against those that the system trusts. The client has no way to turn this off.
@@ -572,14 +573,65 @@ These always apply. Each upstream's client can have others, set in code:
 |---|---|---|
 | `connection_timeout` | Opening a connection, including the TLS handshake. Part of the attempt. | 1 second |
 | `attempt_timeout` | One [attempt](GLOSSARY.md), including reading the whole body | 2 seconds |
-| `call_timeout` | The whole call | 7 seconds |
+| `call_timeout` | The whole call, with every attempt and wait | 7 seconds |
 | `response_body` | The size of the response body, in bytes | 1048576 (1 MiB) |
+| `attempts` | The number of [attempts](GLOSSARY.md), including the first. 1 turns [retries](#retries) off. | 3 |
 
 ```rust
 let client = Client::new(Limits { attempt_timeout: Duration::from_secs(5), ..Limits::default() });
 ```
 
 **Keep `call_timeout` below [`HTTP_REQUEST_TIMEOUT_MS`](#request-timeout)**, 10 seconds by default. Otherwise that timeout expires first, and the caller gets a 503 without the cause in the logs. Nothing checks this. If a handler makes several calls one after another, their call timeouts add up.
+
+### Retries
+
+A call that fails for a transient reason is tried again, so that a brief fault does not fail it.
+
+| An attempt ends with | Retried |
+|---|---|
+| A connection that cannot be opened, or that is closed or reset before the whole response arrives | Yes |
+| The connection or attempt timeout | Yes |
+| Status 429, 502, 503 or 504 | Yes |
+| Any other status, including 500 | No |
+| A certificate that is not trusted | No |
+| A response body over the limit, or a response that is not valid HTTP | No |
+
+**Only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` are retried**, because sending them twice has the same effect as sending them once. An upstream that does not keep to this needs `attempts: 1`. A retry can also get another answer, such as a 404 for a `DELETE` that the first attempt had already done.
+
+Mark another request as safe to repeat only if its effect cannot happen twice, such as when the upstream checks an idempotency key:
+
+```rust
+let key = HeaderName::from_static("idempotency-key");
+let response = client
+    .request(Method::POST, &url)
+    .header(key, payment_id)
+    .body(payment)
+    .safe_to_repeat()
+    .send()
+    .await?;
+```
+
+The waits between attempts are random, so that the clients of a struggling upstream do not all return at once:
+
+- Before the first retry, the wait is from 0 up to 100 ms. The upper end doubles for each later retry, and never exceeds 1 second.
+- If a response that is retried has a valid `Retry-After`, in seconds or as a date, the wait is at least that long, also beyond 1 second. An invalid one is ignored.
+
+The [call timeout](GLOSSARY.md) limits all of it:
+
+- A retry starts only if its wait ends before the call timeout. Otherwise the call returns the last response or error at once.
+- The call timeout cuts the last attempt short if it expires first. The call then fails, even if an earlier attempt got a response.
+
+When the attempts run out, the call returns the last response as a normal response, or the last error.
+
+A call that was retried logs one line at `WARN` when it ends, also if it succeeds or is cancelled, so that a weakening upstream shows even with [telemetry](#telemetry) off. A call with one attempt does not.
+
+```json
+{"correlation_id":"checkout-42","level":"WARN","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::http_client","timestamp":"2026-12-22T12:00:00.000000Z","attempts":2,"message":"upstream call retried","status":200,"upstream":"127.0.0.1:9000"}
+```
+
+The library may also send a request again by itself: if a reused connection turns out to be closed before any of the request was sent, it opens a new one. This cannot be turned off, and does not count as an attempt.
+
+[ADR 0006](docs/adr/0006-bounded-retries-without-circuit-breaker.md) explains why there is no circuit breaker or retry budget.
 
 ### When a call fails
 
@@ -631,7 +683,8 @@ An upstream that fails does not change [`/readyz`](#health-checks): taking every
 
 | Not included | Why |
 |---|---|
-| Retries, trace headers, the correlation ID, spans and metrics for calls | They come later in this milestone |
+| Trace headers, the correlation ID, spans and metrics for calls | They come later in this milestone |
+| A circuit breaker or a retry budget | A service needs one only for some upstreams. See [ADR 0006](docs/adr/0006-bounded-retries-without-circuit-breaker.md). |
 | Streamed request or response bodies | The attempt timeout and the body limit cover the whole body |
 | HTTP/2 | HTTP/1.1 is enough for a few calls at a time |
 | Private certificate authorities and client certificates | They depend on the service and where it runs |

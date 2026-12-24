@@ -240,9 +240,12 @@ mod tests {
         net::SocketAddr,
         pin::Pin,
         process::{Command, ExitCode},
-        sync::{Arc, Mutex, Once},
+        sync::{
+            Arc, Mutex, Once,
+            atomic::{AtomicUsize, Ordering},
+        },
         task::{Context, Poll},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
 
     use axum::{
@@ -2875,7 +2878,7 @@ mod tests {
     async fn a_handler_gets_the_response_of_an_upstream_whatever_its_status() {
         let _logs = Logs::capture(Level::INFO);
 
-        for status in [200, 302, 404, 500, 503] {
+        for status in [200, 302, 404, 500] {
             let response = ResponseTemplate::new(status)
                 .insert_header("x-stock", "7")
                 .insert_header("location", "/elsewhere")
@@ -2895,6 +2898,329 @@ mod tests {
         }
     }
 
+    /// An upstream that answers the first request with `first`, and every later one with `then`.
+    async fn upstream_in_turn(first: ResponseTemplate, then: ResponseTemplate) -> MockServer {
+        let upstream = upstream(then).await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(first)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    #[tokio::test]
+    async fn a_call_that_fails_once_is_tried_again() {
+        let _logs = Logs::capture(Level::INFO);
+        let ok = ResponseTemplate::new(200).set_body_string("in stock");
+        let upstream = upstream_in_turn(ResponseTemplate::new(503), ok).await;
+
+        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+        let response = send(router, request("GET", "/any")).await;
+
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, "in stock");
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_some_statuses_are_tried_again_and_the_last_response_is_returned() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (status, attempts) in [
+            (429, 3),
+            (502, 3),
+            (503, 3),
+            (504, 3),
+            (408, 1),
+            (500, 1),
+            (501, 1),
+            (505, 1),
+        ] {
+            let response = ResponseTemplate::new(status).set_body_string("try later");
+            let upstream = upstream(response).await;
+            let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+
+            let response = send(router, request("GET", "/any")).await;
+
+            assert_eq!(response.status(), status);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, "try later");
+            let received = upstream.received_requests().await.unwrap();
+            assert_eq!(received.len(), attempts, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_can_change_the_number_of_attempts() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (limit, attempts) in [(0, 1), (1, 1), (2, 2), (5, 5)] {
+            let upstream = upstream(ResponseTemplate::new(503)).await;
+            let limits = Limits {
+                attempts: limit,
+                ..Limits::default()
+            };
+            let router = router_calling(Client::new(limits), &upstream.uri());
+
+            send(router, request("GET", "/any")).await;
+
+            let received = upstream.received_requests().await.unwrap();
+            assert_eq!(received.len(), attempts, "{limit}");
+        }
+    }
+
+    /// Calls `url` with `method` from a handler, with the body `two books`, and returns how often
+    /// the upstream received it.
+    async fn attempts_of(method: Method, safe_to_repeat: bool) -> usize {
+        let upstream = upstream(ResponseTemplate::new(503)).await;
+        let url = upstream.uri();
+        let client = Client::new(Limits::default());
+        let calling = method.clone();
+        let router = router_with(Router::new().route(
+            "/call",
+            get(async move || {
+                let mut request = client.request(calling, &url).body("two books");
+                if safe_to_repeat {
+                    request = request.safe_to_repeat();
+                }
+                Ok::<_, Error>(request.send().await?.status)
+            }),
+        ));
+
+        send(router, request("GET", "/call")).await;
+
+        let received = upstream.received_requests().await.unwrap();
+        for attempt in &received {
+            assert_eq!(attempt.method, method);
+            assert_eq!(attempt.body, b"two books");
+        }
+        received.len()
+    }
+
+    #[tokio::test]
+    async fn only_a_request_that_is_safe_to_repeat_is_tried_again() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::PUT,
+            Method::DELETE,
+        ] {
+            assert_eq!(attempts_of(method.clone(), false).await, 3, "{method}");
+        }
+        let other = Method::from_bytes(b"PURGE").unwrap();
+        for method in [Method::POST, Method::PATCH, Method::TRACE, other] {
+            assert_eq!(attempts_of(method.clone(), false).await, 1, "{method}");
+            assert_eq!(attempts_of(method.clone(), true).await, 3, "{method}");
+        }
+    }
+
+    /// Calls an upstream that first answers 503 with `retry_after`, and then 200. Returns the
+    /// status that the handler got, the number of attempts and how long the call took.
+    async fn call_told_to_retry_after(retry_after: &str) -> (StatusCode, usize, Duration) {
+        let unavailable = ResponseTemplate::new(503).insert_header("retry-after", retry_after);
+        let upstream = upstream_in_turn(unavailable, ResponseTemplate::new(200)).await;
+        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+
+        let start = Instant::now();
+        let response = send(router, request("GET", "/any")).await;
+
+        let took = start.elapsed();
+        let attempts = upstream.received_requests().await.unwrap().len();
+        (response.status(), attempts, took)
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_at_least_as_long_as_retry_after_says() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let (status, attempts, took) = call_told_to_retry_after("1").await;
+
+        assert_eq!((status, attempts), (StatusCode::OK, 2));
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+
+        // A date has no fraction of a second, so this one is between 1 and 2 seconds away.
+        let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(2));
+
+        let (status, attempts, _) = call_told_to_retry_after(&date).await;
+
+        assert_eq!((status, attempts), (StatusCode::OK, 2), "{date}");
+        let early = httpdate::parse_http_date(&date)
+            .unwrap()
+            .duration_since(SystemTime::now());
+        assert!(early.is_err(), "{early:?} before {date}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_or_past_retry_after_does_not_delay_a_retry() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for retry_after in [
+            "",
+            "soon",
+            "-5",
+            "+5",
+            "5.0",
+            "5s",
+            "Fri, 32 Dec 2100 00:00:00 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+        ] {
+            let (status, attempts, took) = call_told_to_retry_after(retry_after).await;
+
+            assert_eq!((status, attempts), (StatusCode::OK, 2), "{retry_after}");
+            assert!(took < Duration::from_secs(1), "{retry_after}: {took:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_would_outlast_the_call_timeout_returns_the_response_at_once() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for retry_after in ["7", "99999999999999999999", "Fri, 31 Dec 2100 00:00:00 GMT"] {
+            let (status, attempts, took) = call_told_to_retry_after(retry_after).await;
+
+            let expected = (StatusCode::SERVICE_UNAVAILABLE, 1);
+            assert_eq!((status, attempts), expected, "{retry_after}");
+            assert!(took < Duration::from_secs(1), "{retry_after}: {took:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_call_timeout_cuts_the_last_attempt_short() {
+        let unavailable =
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let answers = vec![
+            (unavailable.to_owned(), Then::Close),
+            (String::new(), Then::Stall),
+        ];
+        let (upstream, connections) = raw_upstream_in_turn(answers).await;
+        let limits = Limits {
+            call_timeout: Duration::from_millis(500),
+            ..UNREACHED_LIMITS
+        };
+
+        let start = Instant::now();
+        let cause = format!("call to {upstream} failed: the call timed out");
+        assert_times_out(limits, &format!("http://{upstream}/"), &cause).await;
+
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// The lines at `WARN`, after checking that no line of any level has anything secret.
+    fn warnings(logs: &Logs) -> Vec<Value> {
+        let lines = logs.take();
+        for line in &lines {
+            assert!(!line.to_string().contains("secret"), "{line}");
+        }
+        lines
+            .into_iter()
+            .filter(|line| line["level"] == "WARN")
+            .collect()
+    }
+
+    fn secret_url(upstream: impl fmt::Display) -> String {
+        format!("http://secret-user:secret-pass@{upstream}/secret-path?key=secret")
+    }
+
+    #[tokio::test]
+    async fn a_call_that_needed_a_retry_logs_one_warning_when_it_ends() {
+        for (last, status) in [(200, 200), (500, 500), (503, 503)] {
+            let logs = Logs::capture(Level::TRACE);
+            let unavailable = ResponseTemplate::new(503).set_body_string("secret");
+            let then = ResponseTemplate::new(last).set_body_string("secret");
+            let upstream = upstream_in_turn(unavailable, then).await;
+            let url = secret_url(upstream.address());
+
+            let router = router_calling(Client::new(Limits::default()), &url);
+            let response = send(router, request("GET", "/any")).await;
+
+            let lines = warnings(&logs);
+            // A 5xx that the handler passes on makes its request line an `ERROR`, not a `WARN`.
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let line = &lines[0];
+            assert_eq!(line["message"], "upstream call retried");
+            assert_eq!(line["upstream"], upstream.address().to_string());
+            let attempts = upstream.received_requests().await.unwrap().len();
+            assert_eq!(line["attempts"], attempts);
+            assert_eq!(line["status"], status);
+            assert_eq!(line.get("error"), None, "{line}");
+            assert_eq!(line["request_id"], header(&response, "x-request-id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_warning_has_the_error_of_a_call_that_still_failed() {
+        let logs = Logs::capture(Level::TRACE);
+        let refused = refusing_address().await;
+        let router = router_calling(Client::new(UNREACHED_LIMITS), &secret_url(refused));
+
+        send(router, request("GET", "/any")).await;
+
+        let lines = warnings(&logs);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["upstream"], refused.to_string());
+        assert_eq!(lines[0]["attempts"], 3);
+        assert_eq!(lines[0].get("status"), None);
+        let error = lines[0]["error"].as_str().unwrap();
+        assert!(error.contains("Connection refused"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_did_not_need_a_retry_logs_no_warning() {
+        let logs = Logs::capture(Level::TRACE);
+
+        for (status, retry_after) in [(200, "0"), (500, "0"), (503, "3600")] {
+            let response = ResponseTemplate::new(status).insert_header("retry-after", retry_after);
+            let upstream = upstream(response).await;
+            let url = secret_url(upstream.address());
+            let router = router_calling(Client::new(Limits::default()), &url);
+
+            send(router, request("GET", "/any")).await;
+
+            assert_eq!(warnings(&logs), Vec::<Value>::new(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retried_call_that_is_cancelled_still_logs_its_warning() {
+        let logs = Logs::capture(Level::TRACE);
+        let unavailable =
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let answers = vec![
+            (unavailable.to_owned(), Then::Close),
+            (String::new(), Then::Stall),
+        ];
+        let (upstream, _) = raw_upstream_in_turn(answers).await;
+        let url = secret_url(upstream);
+        let client = Client::new(UNREACHED_LIMITS);
+        let calling = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
+        // The request times out long before the call would.
+        let request_timeout = Duration::from_millis(500);
+        let router = with_middleware(
+            request_timeout,
+            LARGE,
+            Stopping::default(),
+            None,
+            Router::new().route("/call", calling),
+        );
+
+        let response = send(router, request("GET", "/call")).await;
+
+        assert_eq!(response.status(), 503);
+        let lines = warnings(&logs);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["attempts"], 2);
+        assert_eq!(lines[0]["error"], "the call was cancelled");
+        assert_eq!(lines[0]["request_id"], header(&response, "x-request-id"));
+    }
+
     /// What an upstream does with its connection after it has sent its answer.
     #[derive(Clone, Copy, Debug)]
     enum Then {
@@ -2906,13 +3232,22 @@ mod tests {
     /// An upstream that reads the start of each request, sends `answer` as it is, and then does
     /// what `then` says. Returns its address.
     async fn raw_upstream(answer: impl Into<String>, then: Then) -> SocketAddr {
-        let answer = answer.into();
+        raw_upstream_in_turn(vec![(answer.into(), then)]).await.0
+    }
+
+    /// An upstream like [`raw_upstream`], with one of `answers` for each connection in turn, and
+    /// the last one for every later connection. Also returns how many connections it has had.
+    async fn raw_upstream_in_turn(answers: Vec<(String, Then)>) -> (SocketAddr, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         tokio::spawn(async move {
             let mut stalled = Vec::new();
             loop {
                 let (mut connection, _) = listener.accept().await.unwrap();
+                let turn = accepted.fetch_add(1, Ordering::SeqCst);
+                let (answer, then) = &answers[turn.min(answers.len() - 1)];
                 let _ = connection.read(&mut [0; 4096]).await.unwrap();
                 connection.write_all(answer.as_bytes()).await.unwrap();
                 match then {
@@ -2922,7 +3257,7 @@ mod tests {
                 }
             }
         });
-        address
+        (address, connections)
     }
 
     /// An address that refuses connections.
@@ -2937,6 +3272,7 @@ mod tests {
         attempt_timeout: LONG,
         call_timeout: LONG,
         response_body: LARGE,
+        attempts: 3,
     };
 
     /// Calls `url` from a handler, and checks that the client gets only the standard error, and
@@ -2993,6 +3329,7 @@ mod tests {
         assert_eq!(limits.attempt_timeout, Duration::from_secs(2));
         assert_eq!(limits.call_timeout, Duration::from_secs(7));
         assert_eq!(limits.response_body, 1_048_576);
+        assert_eq!(limits.attempts, 3);
     }
 
     #[tokio::test]
@@ -3063,12 +3400,75 @@ mod tests {
         }
     }
 
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    #[tokio::test]
+    async fn a_failed_connection_or_a_slow_attempt_is_tried_again() {
+        let _logs = Logs::capture(Level::INFO);
+        let cut_off = "HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nhalf";
+        let failures = [
+            // Reset and closed before the response, and in the middle of the body.
+            ("", Then::Reset),
+            ("", Then::Close),
+            (cut_off, Then::Close),
+            (cut_off, Then::Reset),
+            // Silent, and stalled after the headers.
+            ("", Then::Stall),
+            (cut_off, Then::Stall),
+        ];
+
+        for (answer, then) in failures {
+            let answers = vec![(answer.to_owned(), then), (OK.to_owned(), Then::Close)];
+            let (upstream, connections) = raw_upstream_in_turn(answers).await;
+            let limits = Limits {
+                attempt_timeout: SHORT * 4,
+                ..UNREACHED_LIMITS
+            };
+            let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+
+            let response = send(router, request("GET", "/any")).await;
+
+            assert_eq!(response.status(), 200, "{answer:?} {then:?}");
+            assert_eq!(connections.load(Ordering::SeqCst), 2, "{answer:?} {then:?}");
+        }
+    }
+
+    /// Another attempt would get the same answer.
+    #[tokio::test]
+    async fn a_response_that_cannot_be_read_is_not_asked_for_again() {
+        let _logs = Logs::capture(Level::INFO);
+        let limits = Limits {
+            response_body: 10,
+            ..UNREACHED_LIMITS
+        };
+
+        for answer in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nb\r\nhello world\r\n",
+            "nonsense\r\n\r\n",
+        ] {
+            let answers = vec![(answer.to_owned(), Then::Stall)];
+            let (upstream, connections) = raw_upstream_in_turn(answers).await;
+            let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+
+            let response = send(router, request("GET", "/any")).await;
+
+            assert_eq!(response.status(), 502, "{answer:?}");
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{answer:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_call_is_not_sent_again() {
         let _logs = Logs::capture(Level::INFO);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let router = router_calling(Client::new(UNREACHED_LIMITS), &url);
+        let limits = Limits {
+            attempts: 1,
+            ..UNREACHED_LIMITS
+        };
+        let router = router_calling(Client::new(limits), &url);
 
         let exchange = async {
             let calling = tokio::spawn(send(router, request("GET", "/any")));
