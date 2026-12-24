@@ -9,6 +9,8 @@ IMAGE := $(shell sed -n 's/^name = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1 | tr 
 # Builds for this machine if empty. Otherwise linux/amd64 or linux/arm64, from the command line only:
 # the environment could hold a PLATFORM meant for another tool.
 PLATFORM :=
+# Docker would use it when PLATFORM is empty, for the build and for the integration tests.
+unexport DOCKER_DEFAULT_PLATFORM
 # An image for a named platform gets its own tag and ID file, such as rmt:arm64, so that it never
 # replaces the one for this machine.
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
