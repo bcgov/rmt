@@ -495,6 +495,19 @@ mod tests {
                     }),
                 )
                 .route(
+                    "/spawn-in-span",
+                    get(|| async {
+                        async {
+                            let task = async { tracing::error!("task log") };
+                            tokio::spawn(task.instrument(tracing::Span::current()))
+                                .await
+                                .unwrap();
+                        }
+                        .instrument(tracing::info_span!("work"))
+                        .await;
+                    }),
+                )
+                .route(
                     "/spawn",
                     get(|| async {
                         let task = std::future::pending::<()>();
@@ -1204,6 +1217,33 @@ mod tests {
 
         assert!(spans.take().is_empty());
         assert!(logs.take().iter().any(|line| line["message"] == "checked"));
+    }
+
+    /// Its span is less severe than some levels, but the task has no other link to the request.
+    #[tokio::test]
+    async fn a_line_from_a_task_that_continues_a_span_has_both_ids() {
+        for level in [Level::ERROR, Level::INFO, Level::TRACE] {
+            let without_telemetry = Logs::capture(level);
+            check(&without_telemetry).await;
+            drop(without_telemetry);
+
+            let (with_telemetry, _spans) = Logs::capture_with_spans(level);
+            check(&with_telemetry).await;
+        }
+
+        async fn check(logs: &Logs) {
+            let response = send(router_with_test_routes(), request("GET", "/spawn-in-span")).await;
+
+            let lines = logs.take();
+            let line = lines.iter().find(|line| line["message"] == "task log");
+            let line = line.expect("the task should log");
+            for (name, field) in [
+                ("x-request-id", "request_id"),
+                ("x-correlation-id", "correlation_id"),
+            ] {
+                assert_eq!(line[field], header(&response, name), "{line}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -670,7 +670,14 @@ fn without_an_endpoint_nothing_is_exported() {
 
 #[test]
 fn an_invalid_endpoint_is_logged_without_its_value() {
-    for value in ["", "https://secret-host", "http://user:secret@collector"] {
+    // Valid by itself, but too long for a URL once the path for traces is added.
+    let too_long = format!("{:a<65530}", "http://collector/secret/");
+    for value in [
+        "",
+        "https://secret-host",
+        "http://user:secret@collector",
+        &too_long,
+    ] {
         let output = service(&[(ENDPOINT, value)]).output().unwrap();
 
         assert_startup_failure(&output);

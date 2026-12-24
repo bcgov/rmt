@@ -67,15 +67,15 @@ impl Telemetry {
     /// The library reads `OTEL_*` variables for anything that is not set here, so set everything
     /// that it allows. [`ExportClient`] removes the headers that they add.
     pub fn start(endpoint: &str) -> Self {
-        let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
         let exporter = SpanExporter::builder()
             .with_http()
             .with_http_client(ExportClient::new())
-            .with_endpoint(format!("{endpoint}/v1/traces"))
+            .with_endpoint(traces_url(endpoint))
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(EXPORT_TIMEOUT)
             .build()
-            .expect("a valid endpoint should be enough for the exporter");
+            // Without the library's error, which contains the endpoint.
+            .unwrap_or_else(|_| panic!("a valid endpoint should be enough for the exporter"));
         let batches = BatchConfigBuilder::default()
             .with_max_queue_size(QUEUE_SIZE)
             .with_max_export_batch_size(BATCH_SIZE)
@@ -109,6 +109,12 @@ impl Telemetry {
         });
         let _ = tokio::time::timeout(limit, flushed).await;
     }
+}
+
+/// Where traces go, for the collector at `endpoint`.
+pub fn traces_url(endpoint: &str) -> String {
+    let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
+    format!("{endpoint}/v1/traces")
 }
 
 /// The identity of this process.
@@ -176,7 +182,10 @@ impl HttpClient for ExportClient {
     }
 }
 
-/// Turns spans of `INFO` and above into OpenTelemetry's, whatever `LOG_LEVEL` is.
+/// The least severe spans that are exported, whatever `LOG_LEVEL` is.
+pub const SPAN_LEVEL: Level = Level::INFO;
+
+/// Turns spans of [`SPAN_LEVEL`] and above into OpenTelemetry's.
 pub fn layer<S>(tracer: SdkTracer) -> impl Layer<S> + Send + Sync
 where
     S: Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
@@ -190,7 +199,7 @@ where
         .with_tracked_inactivity(false)
         // Log events stay out, because their text can hold what must not leave the service.
         .with_filter(filter_fn(|metadata| {
-            metadata.is_span() && *metadata.level() <= Level::INFO
+            metadata.is_span() && *metadata.level() <= SPAN_LEVEL
         }))
 }
 
@@ -208,6 +217,9 @@ impl RequestTrace {
             let _ = span.set_parent(Context::new().with_telemetry_suppressed());
         }
         let context = span.context();
+        if !context.span().is_recording() {
+            return Self(context);
+        }
 
         let method = known_method(request.method());
         let mut name = method.unwrap_or("HTTP").to_owned();

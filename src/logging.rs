@@ -2,9 +2,10 @@ use std::{io, sync::mpsc, thread};
 
 use opentelemetry_sdk::trace::SdkTracer;
 use tokio::sync::oneshot;
-use tracing::{Level, Span, Subscriber, level_filters::LevelFilter};
+use tracing::{Level, Span, Subscriber};
 use tracing_subscriber::{
-    Layer, Registry,
+    Registry,
+    filter::filter_fn,
     fmt::MakeWriter,
     layer::SubscriberExt,
     registry::{LookupSpan, SpanRef},
@@ -118,10 +119,26 @@ where
         request_ids(span).map(|ids| ids.correlation_id)
     });
 
+    // Also lets exported spans through that are less severe than `level`. They must lead to their
+    // request's IDs, because a task that continues one has no other link to them.
+    let span_level = match tracer {
+        Some(_) => level.max(telemetry::SPAN_LEVEL),
+        None => level,
+    };
+    let enabled = filter_fn(move |metadata| {
+        let least_severe = if metadata.is_span() {
+            span_level
+        } else {
+            level
+        };
+        *metadata.level() <= least_severe
+    })
+    .with_max_level_hint(span_level);
+
     tracing_subscriber::registry()
         .with(tracer.map(telemetry::layer))
-        // Only for the log lines, so that the level does not remove spans from a trace.
-        .with(json.with_filter(LevelFilter::from_level(level)))
+        .with(enabled)
+        .with(json)
 }
 
 /// A span that adds `ids` to every line written inside it, at any depth.

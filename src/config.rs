@@ -8,6 +8,8 @@ use std::{
 use axum::http::Uri;
 use tracing::Level;
 
+use crate::telemetry;
+
 const HTTP_HOST: &str = "HTTP_HOST";
 const HTTP_PORT: &str = "HTTP_PORT";
 const HTTP_REQUEST_TIMEOUT_MS: &str = "HTTP_REQUEST_TIMEOUT_MS";
@@ -225,10 +227,12 @@ fn parse_level(value: &str) -> Option<Level> {
 
 fn parse_endpoint(value: &str) -> Option<String> {
     let rest = value.strip_prefix("http://")?;
-    // `Uri` accepts a query, and drops a fragment without an error.
-    if value.contains(['?', '#']) || value.parse::<Uri>().is_err() {
+    // `Uri` accepts a query and characters outside ASCII, and drops a fragment without an error.
+    if value.contains(['?', '#']) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
         return None;
     }
+    // What the exporter will use, because a URL has a maximum length.
+    telemetry::traces_url(value).parse::<Uri>().ok()?;
     let authority = rest.split('/').next()?;
     let (host, port) = match authority.strip_prefix('[') {
         Some(rest) => {
@@ -569,6 +573,8 @@ mod tests {
             "http://collector:4318/path#",
             "http://col lector",
             "http://collector/a path",
+            "http://collector/path\u{a0}",
+            "http://collector/\u{e9}",
             "http://coll%65ctor",
             "http://collector,other",
             "http://::1",
