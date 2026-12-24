@@ -1,5 +1,7 @@
 //! Calls other services over HTTP. See "HTTP client" in `README.md`.
 
+mod span;
+
 use std::{
     io, iter,
     time::{Duration, SystemTime},
@@ -14,7 +16,13 @@ use reqwest::{
 };
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::error::{self, Error};
+use crate::{
+    error::{self, Error},
+    logging,
+    request_log::X_CORRELATION_ID,
+};
+
+use span::AttemptSpan;
 
 /// The longest wait before the first retry. It doubles for each later one.
 const FIRST_WAIT_CAP: Duration = Duration::from_millis(100);
@@ -57,6 +65,7 @@ impl Default for Limits {
 pub struct Client {
     http: reqwest::Client,
     limits: Limits,
+    context_headers: bool,
 }
 
 impl Client {
@@ -72,7 +81,18 @@ impl Client {
             .retry(retry::never())
             .build()
             .expect("the HTTP client should start");
-        Self { http, limits }
+        Self {
+            http,
+            limits,
+            context_headers: true,
+        }
+    }
+
+    /// Stops sending `X-Correlation-ID`, `traceparent` and `tracestate`, such as to a third party
+    /// that should not see internal IDs. Calls still have their spans.
+    pub fn without_context_headers(mut self) -> Self {
+        self.context_headers = false;
+        self
     }
 
     pub fn get(&self, url: &str) -> Request {
@@ -87,6 +107,7 @@ impl Client {
                 .map_or(true, |url| has_readable_credentials(&url)),
             http: self.http.request(method, url),
             limits: self.limits,
+            context_headers: self.context_headers,
             safe_to_repeat: false,
         }
     }
@@ -99,6 +120,7 @@ pub struct Request {
     /// See [`has_readable_credentials`].
     readable_credentials: bool,
     limits: Limits,
+    context_headers: bool,
     safe_to_repeat: bool,
 }
 
@@ -128,10 +150,12 @@ impl Request {
             http,
             readable_credentials,
             limits,
+            context_headers,
             safe_to_repeat,
         } = self;
         let (client, request) = http.build_split();
-        let request = request.map_err(|error| CallError::from_library("a call failed", error))?;
+        let mut request =
+            request.map_err(|error| CallError::from_library("a call failed", error))?;
         let upstream = host_and_port(request.url());
         let failed = format!("call to {upstream} failed");
         if request.method() == Method::CONNECT {
@@ -146,10 +170,26 @@ impl Request {
             )));
         }
 
-        let repeatable = safe_to_repeat || is_repeatable(request.method());
+        if context_headers && let Some(id) = logging::current_correlation_id() {
+            let id = HeaderValue::from_str(&id)
+                .expect("a correlation ID should contain only characters allowed in a header");
+            request.headers_mut().insert(X_CORRELATION_ID, id);
+        }
+
+        let limits = if safe_to_repeat || is_repeatable(request.method()) {
+            limits
+        } else {
+            Limits {
+                attempts: 1,
+                ..limits
+            }
+        };
         let mut log = RetryLog {
             upstream: &upstream,
-            attempts: 1,
+            progress: Progress {
+                attempts: 1,
+                span: None,
+            },
             outcome: None,
         };
         let started = Instant::now();
@@ -158,13 +198,17 @@ impl Request {
             &request,
             started,
             limits,
-            repeatable,
+            context_headers,
             &failed,
-            &mut log.attempts,
+            &mut log.progress,
         );
         let result = timeout(limits.call_timeout, calling)
             .await
             .unwrap_or_else(|_| Err(Failure::timed_out(&failed, "the call")));
+        // Only the call timeout leaves an attempt in progress.
+        if let Some(span) = log.progress.span.take() {
+            span.finish(Some("timeout"));
+        }
         log.outcome = Some(match &result {
             Ok((status, ..)) => Ok(*status),
             Err(failure) => Err(failure.error.cause().to_owned()),
@@ -240,6 +284,8 @@ struct Failure {
     error: CallError,
     /// Whether another attempt may get a response.
     transient: bool,
+    /// The `error.type` in the span of the attempt.
+    error_type: &'static str,
 }
 
 impl Failure {
@@ -248,6 +294,7 @@ impl Failure {
         Self {
             error: CallError::Timeout(format!("{failed}: {what} timed out")),
             transient: true,
+            error_type: "timeout",
         }
     }
 }
@@ -326,42 +373,58 @@ fn is_transient_status(status: StatusCode) -> bool {
     )
 }
 
-/// Makes the attempts of a call, and returns how the last one ended. `made` counts them, also if
-/// the caller drops this future.
+/// How far a call has got, kept outside [`attempts`] for when its future is dropped.
+struct Progress {
+    /// The attempts so far, including one in progress.
+    attempts: u32,
+    /// The span of the attempt in progress.
+    span: Option<AttemptSpan>,
+}
+
+/// Makes the attempts of a call, and returns how the last one ended.
 async fn attempts(
     client: &reqwest::Client,
     request: &reqwest::Request,
     started: Instant,
     limits: Limits,
-    repeatable: bool,
+    context_headers: bool,
     failed: &str,
-    made: &mut u32,
+    progress: &mut Progress,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
     loop {
-        let request = request
+        let mut request = request
             .try_clone()
             .expect("a body of bytes can be sent again");
         // Kept apart from the result, because the body that follows the header can be lost.
         let mut asked_for: Option<RetryAfter> = None;
+        let retry = progress.attempts - 1;
+        let span = progress.span.insert(AttemptSpan::start(&request, retry));
+        if context_headers {
+            span.add_trace_context(request.headers_mut());
+        }
         let attempt = attempt(
             client,
             request,
             limits.response_body,
             failed,
             &mut asked_for,
+            span,
         );
         let result = timeout(limits.attempt_timeout, attempt)
             .await
             .unwrap_or_else(|_| Err(Failure::timed_out(failed, "the attempt")));
+        if let Some(span) = progress.span.take() {
+            span.finish(result.as_ref().err().map(|failure| failure.error_type));
+        }
         let transient = match &result {
             Ok((status, ..)) => is_transient_status(*status),
             Err(failure) => failure.transient,
         };
-        if !transient || !repeatable || *made >= limits.attempts {
+        if !transient || progress.attempts >= limits.attempts {
             return result;
         }
         let asked_for = asked_for.map_or(Duration::ZERO, RetryAfter::wait);
-        let wait = random_wait(*made).max(asked_for);
+        let wait = random_wait(progress.attempts).max(asked_for);
         // An attempt that the wait leaves no time for would only replace this result.
         if wait >= limits.call_timeout.saturating_sub(started.elapsed()) {
             return result;
@@ -371,7 +434,7 @@ async fn attempts(
         if started.elapsed() >= limits.call_timeout {
             return result;
         }
-        *made += 1;
+        progress.attempts += 1;
     }
 }
 
@@ -379,14 +442,14 @@ async fn attempts(
 /// cancelled, such as by the request timeout, is logged too.
 struct RetryLog<'a> {
     upstream: &'a str,
-    attempts: u32,
+    progress: Progress,
     /// The status of the last response or the cause of the failure. Nothing until the call ends.
     outcome: Option<Result<StatusCode, String>>,
 }
 
 impl Drop for RetryLog<'_> {
     fn drop(&mut self) {
-        if self.attempts == 1 {
+        if self.progress.attempts == 1 {
             return;
         }
         let (status, error) = match &self.outcome {
@@ -396,7 +459,7 @@ impl Drop for RetryLog<'_> {
         };
         tracing::warn!(
             upstream = self.upstream,
-            attempts = self.attempts,
+            attempts = self.progress.attempts,
             status,
             error,
             "upstream call retried"
@@ -410,19 +473,33 @@ async fn attempt(
     body_limit: usize,
     failed: &str,
     asked_for: &mut Option<RetryAfter>,
+    span: &mut AttemptSpan,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
-    let library_error = |error: reqwest::Error| Failure {
-        transient: is_transient_error(&error),
-        error: CallError::from_library(failed, error),
+    let library_error = |error: reqwest::Error| {
+        let transient = is_transient_error(&error);
+        let error_type = if error.is_timeout() {
+            "timeout"
+        } else if transient {
+            "connection_error"
+        } else {
+            "_OTHER"
+        };
+        Failure {
+            error: CallError::from_library(failed, error),
+            transient,
+            error_type,
+        }
     };
     let too_large = || Failure {
         error: CallError::Failed(format!(
             "{failed}: the response body is over the limit of {body_limit} bytes"
         )),
         transient: false,
+        error_type: "response_body_too_large",
     };
 
     let mut response = client.execute(request).await.map_err(library_error)?;
+    span.response(response.status(), response.version());
     *asked_for = RetryAfter::of(response.headers());
     // The length of the body that follows, so 0 for HEAD, whatever its header says.
     if response

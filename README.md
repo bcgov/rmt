@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. The ninth is in progress: there is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, but no traces or metrics yet. Later milestones are listed in the [roadmap](#roadmap).
+The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. The ninth is in progress: there is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives), but has no metrics yet. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -340,7 +340,7 @@ The service never logs a request's query string, headers or body, at any `LOG_LE
 
 | Place | Where it goes |
 |---|---|
-| A path | `path` is the real path, not the route's pattern, and so is `url.path` in [traces](#traces). Accept a token in a header or the body, not in a route such as `/reset/{token}`. |
+| A path | `path` is the real path, not the route's pattern, and so is `url.path` in [traces](#traces). Accept a token in a header or the body, not in a route such as `/reset/{token}`. The path of a URL that you call is in `url.full` of its [span](#spans-of-calls-to-upstreams), so send a token to an upstream in a header too. |
 | An error or any of its causes | `error` has the text of the whole chain when a handler returns an unexpected error, and the cause when [a call to an upstream](#when-a-call-fails) fails |
 | A panic message | `error` has it as it is. This includes the errors that `unwrap` and `expect` print. |
 | Your own log calls | Every field and message is logged as it is |
@@ -390,7 +390,7 @@ Every export names the service that sent it:
 
 ### Traces
 
-Every request has one server span, except [health checks](#health-checks) and requests that the caller marks as [not sampled](#trace-context). It is named by the method and the route's pattern, such as `GET /orders/{id}`, or only by the method if no route matches. Like `duration_ms` in the [request line](#request-lines), it ends when the response is ready to send.
+Every request has one server span, except [health checks](#health-checks) and requests that the caller marks as [not sampled](#trace-context). Each [attempt](GLOSSARY.md) to call an upstream has a [client span](#spans-of-calls-to-upstreams) below it. The server span is named by the method and the route's pattern, such as `GET /orders/{id}`, or only by the method if no route matches. Like `duration_ms` in the [request line](#request-lines), it ends when the response is ready to send.
 
 | Attribute | Value |
 |---|---|
@@ -419,8 +419,35 @@ let order = load_order(id).instrument(span).await?;
 
 - Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. With telemetry on, less severe ones are disabled, so log lines inside them still have the request's IDs, but `Span::current()` is the span around them. Do not name one as the `parent:` of a span: it would start a trace of its own, even for a request that is not sampled.
 - Log lines are not copied into the trace.
-- A span never has the query string, a header other than a valid correlation ID and the [trace context](#trace-context), the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
+- A span that the service creates never has the query string, a header other than a valid correlation ID and the [trace context](#trace-context), the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
 - A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace. Without it, they start a trace of their own, and are exported even if the request is [not sampled](#trace-context).
+
+#### Spans of calls to upstreams
+
+Every [attempt](GLOSSARY.md) of a [call to an upstream](#http-client) has one client span, so a call that is [retried](#retries) has several. It is named by the method, such as `GET`, and its names and attributes follow OpenTelemetry's HTTP conventions. It ends when the whole response body has arrived, or when the attempt fails.
+
+| Attribute | Value |
+|---|---|
+| `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know. The span's name then has `HTTP` instead. |
+| `http.request.method_original` | The first 1024 bytes of the real method, only if the other is `_OTHER` |
+| `server.address`, `server.port` | The host and port of the URL |
+| `url.full` | The first 1024 bytes of the URL, without its credentials, query string and fragment. **It has the path**, so [keep secrets out of it](#secrets-in-logs). |
+| `http.request.resend_count` | The number of the retry: `1` for the first. Absent for the first attempt. |
+| `http.response.status_code` | The status. Absent if no response arrived. |
+| `network.protocol.version` | The version of the response, such as `1.1`. Absent if no response arrived. |
+| `error.type` | Only for the failures in the next table |
+
+| Outcome | `error.type` | Span status |
+|---|---|---|
+| A whole response with a status below 400 | Absent | Unset |
+| A whole response with a 4xx or 5xx status | The status, such as `404` | Error |
+| The connection, attempt or call timeout expired | `timeout` | Error |
+| A connection that cannot be opened, or that is closed or reset | `connection_error` | Error |
+| A response body over the limit | `response_body_too_large` | Error |
+| The request that made the call was cancelled, such as by its [timeout](#request-timeout) | `cancelled` | Error |
+| Anything else, such as a certificate that is not trusted or a response that is not HTTP | `_OTHER` | Error |
+
+A 4xx is an error here although the handler may expect it, such as a 404. An attempt that fails after its headers arrived has both `http.response.status_code` and the `error.type` of the failure.
 
 #### Trace context
 
@@ -429,12 +456,12 @@ A request with a valid `traceparent` header, as [W3C Trace Context](https://www.
 | Request | What happens |
 |---|---|
 | No `traceparent`, an invalid one or more than one | It starts a new trace. The request does not fail, and nothing is logged about the header. |
-| Its `traceparent` says that the caller is not sampled | No span is exported, including your own in the request's trace. It is still in the [metrics](#metrics), and its [log lines](#logging) have the IDs. |
+| Its `traceparent` says that the caller is not sampled | No span is exported, including your own in the request's trace, and [upstreams are told the same](#what-an-upstream-receives). It is still in the [metrics](#metrics), and its [log lines](#logging) have the IDs. |
 
 - `tracestate` is sent to the collector with the span, and is never logged. Only its first 32 members are kept, and it is dropped if they are over 1024 bytes. The OpenTelemetry library cannot read every entry that W3C allows, such as a key with 14 characters after `@`: such an entry is left out, and the others are kept.
 - `baggage` is ignored.
 - Any client can send these headers, and so choose a trace ID or keep its request out of the traces. Remove them at a proxy if your clients are not trusted.
-- The service does not add them to responses, or to requests that it sends.
+- The service does not add them to responses. It sends them [to upstreams](#what-an-upstream-receives).
 
 ### Metrics
 
@@ -560,10 +587,33 @@ async fn stock(client: &Client, base_url: &str) -> Result<Bytes, Error> {
 - `send` returns every HTTP status as a normal response, even after the [retries](#retries) run out, with its `status`, `headers` and whole `body`. `require_success` turns any status but a 2xx into an error.
 - `request` takes any method but `CONNECT`, and `header` and `body` add to a request. `safe_to_repeat` lets it be [retried](#retries).
 - A call makes up to 3 [attempts](GLOSSARY.md): see [retries](#retries).
+- Each attempt has a [span](#spans-of-calls-to-upstreams), and tells the upstream [which operation it belongs to](#what-an-upstream-receives).
 - Redirects are returned, not followed, so that credentials do not reach an unexpected host.
 - Proxy variables such as `HTTP_PROXY` have no effect.
 - Certificates are always verified, against those that the system trusts. The client has no way to turn this off.
 - **No automated test makes a successful `https://` call or checks that certificates are verified.** Nothing proves that a trusted certificate works, or that an untrusted one is rejected and not retried. Only a TLS handshake that stalls is tested. Add these tests before a service relies on `https://`.
+
+### What an upstream receives
+
+So that the logs and spans of an upstream connect to those of the service, each attempt adds these headers:
+
+| Header | Value | Sent |
+|---|---|---|
+| `X-Correlation-ID` | The [correlation ID](#request-and-correlation-ids) of the request | By a call made within a request |
+| `traceparent` | The trace ID, the ID of the attempt's own [span](#spans-of-calls-to-upstreams) and whether the trace is sampled | With [telemetry](#telemetry) on |
+| `tracestate` | What the caller's [`tracestate`](#trace-context) had | With `traceparent`, if there is something to say |
+
+- They replace headers of the same names that the handler added.
+- The service's own request ID is never sent: see [ADR 0002](docs/adr/0002-request-and-correlation-ids.md).
+- If the caller is [not sampled](#trace-context), no span of the call is exported, and `traceparent` says that it is not sampled.
+- A call from a [health check](#health-checks) sends only `X-Correlation-ID`.
+- A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())`. Without it, its calls send no `X-Correlation-ID` and start traces of their own.
+
+To keep internal IDs from an upstream, such as a third party, turn the headers off for its client. Its calls still have their spans, and headers that the handler adds are still sent:
+
+```rust
+let client = Client::new(Limits::default()).without_context_headers();
+```
 
 ### Limits of a call
 
@@ -676,7 +726,7 @@ To handle a failure yourself, match on `CallError`. To add context to one, chang
    ```
 
 2. Add the variable to the table in [configuration](#configuration), `.env.example` and `compose.yaml`. See [local values](#local-values).
-3. Create one `Client` for the upstream at startup, in `src/main.rs`, and give it to the handlers that need it. Clones share their connections. `Client::new` panics if the system has no trusted certificates.
+3. Create one `Client` for the upstream at startup, in `src/main.rs`, and give it to the handlers that need it. For a third party, consider [turning off the headers](#what-an-upstream-receives) that have internal IDs. Clones share their connections. `Client::new` panics if the system has no trusted certificates.
 4. Remove the lint exception on `mod http_client` in `src/main.rs`, which is there only because the shipped service does not use the client. Then delete what the compiler reports as unused.
 
 An upstream that fails does not change [`/readyz`](#health-checks): taking every instance out of service would turn a partial failure into a full outage.
@@ -685,7 +735,7 @@ An upstream that fails does not change [`/readyz`](#health-checks): taking every
 
 | Not included | Why |
 |---|---|
-| Trace headers, the correlation ID, spans and metrics for calls | They come later in this milestone |
+| Metrics for calls | They come later in this milestone |
 | A circuit breaker or a retry budget | A service needs one only for some upstreams. See [ADR 0006](docs/adr/0006-bounded-retries-without-circuit-breaker.md). |
 | Streamed request or response bodies | The attempt timeout and the body limit cover the whole body |
 | HTTP/2 | HTTP/1.1 is enough for a few calls at a time |

@@ -565,18 +565,18 @@ fn is_well_formed(traceparent: &str) -> bool {
 }
 
 /// The method, if OpenTelemetry knows it. Others are only what a client made up.
-fn known_method(method: &Method) -> Option<&'static str> {
+pub fn known_method(method: &Method) -> Option<&'static str> {
     const KNOWN: [&str; 10] = [
         "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE",
     ];
     KNOWN.into_iter().find(|known| method == known)
 }
 
-fn cut_off(text: &str) -> String {
+pub fn cut_off(text: &str) -> String {
     text[..text.floor_char_boundary(TEXT_LIMIT)].to_owned()
 }
 
-fn protocol_version(version: Version) -> Option<&'static str> {
+pub fn protocol_version(version: Version) -> Option<&'static str> {
     match version {
         Version::HTTP_10 => Some("1.0"),
         Version::HTTP_11 => Some("1.1"),
