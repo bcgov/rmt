@@ -403,6 +403,7 @@ let order = load_order(id).instrument(span).await?;
 
 - Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is.
 - Log lines are not copied into the trace.
+- Every request starts a new trace. A `traceparent` header from the caller is ignored for now.
 - A span never has the query string, a header other than a valid correlation ID, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
 - A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace.
 

@@ -669,8 +669,9 @@ mod tests {
         listed.sort_unstable();
         assert_eq!(listed, requested_names());
         assert_eq!(load(&variables), Ok(Config::default()));
-        assert_eq!(without_default.len(), 1);
-        assert!(load(&without_default).is_ok());
+        for setting in without_default {
+            assert_ne!(load(&[setting]).unwrap(), Config::default(), "{setting:?}");
+        }
     }
 
     #[test]

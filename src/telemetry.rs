@@ -42,7 +42,7 @@ use crate::{health, logging::RequestIds};
 /// The longest that a shutdown waits for the collector.
 pub const FLUSH_LIMIT: Duration = Duration::from_secs(5);
 
-/// How long one export can take, with its retries.
+/// How long one attempt to export can take. After this long, there are no more retries either.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a span waits for others to be sent with it.
 const EXPORT_INTERVAL: Duration = Duration::from_secs(5);

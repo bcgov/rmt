@@ -26,7 +26,8 @@ const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id")
 pub struct Quiet;
 
 /// Logs one line per request, once its response is ready to send. Adds the request's IDs to
-/// every line written during it, and to the response.
+/// every line written during it, and to the response. If telemetry is on, also gives the request
+/// its span.
 pub async fn log_request(request: Request, next: Next) -> Response {
     let ids = RequestIds {
         // An incoming request ID is ignored: see ADR 0002.
@@ -85,8 +86,8 @@ fn header_value(id: &str) -> HeaderValue {
     HeaderValue::from_str(id).expect("an ID should contain only characters allowed in a header")
 }
 
-/// Logs the request and ends its span when dropped, because a request whose client disconnects never finishes:
-/// the server drops it.
+/// Logs the request and ends its trace span when dropped, because a request whose client
+/// disconnects never finishes: the server drops it.
 struct RequestLine {
     method: Method,
     path: String,
