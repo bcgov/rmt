@@ -182,18 +182,26 @@ impl Metrics {
             .build();
         Self { duration }
     }
+
+    fn record(&self, duration: Duration, labels: &[KeyValue]) {
+        // In the unit of the histogram.
+        self.duration.record(duration.as_secs_f64(), labels);
+    }
 }
 
 /// Where traces go, for the collector at `endpoint`.
-pub fn traces_url(endpoint: &str) -> String {
-    let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
-    format!("{endpoint}/v1/traces")
+fn traces_url(endpoint: &str) -> String {
+    signal_url(endpoint, "traces")
 }
 
 /// Where metrics go, for the collector at `endpoint`.
 pub fn metrics_url(endpoint: &str) -> String {
+    signal_url(endpoint, "metrics")
+}
+
+fn signal_url(endpoint: &str, signal: &str) -> String {
     let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
-    format!("{endpoint}/v1/metrics")
+    format!("{endpoint}/v1/{signal}")
 }
 
 /// The identity of this process.
@@ -286,8 +294,9 @@ where
 pub struct RequestTelemetry {
     /// Has the span, which records nothing if telemetry is off.
     context: Context,
-    /// The histogram and the labels that are known from the start. `None` if telemetry is off.
-    duration: Option<(Histogram<f64>, Vec<KeyValue>)>,
+    /// What to record the request with, and the labels that are known from the start. `None` if
+    /// telemetry is off.
+    measurement: Option<(Metrics, Vec<KeyValue>)>,
 }
 
 impl RequestTelemetry {
@@ -307,7 +316,7 @@ impl RequestTelemetry {
             let _ = span.set_parent(Context::new().with_telemetry_suppressed());
             return Self {
                 context: span.context(),
-                duration: None,
+                measurement: None,
             };
         }
 
@@ -343,8 +352,11 @@ impl RequestTelemetry {
             context.span().update_name(name);
             context.span().set_attributes(attributes);
         }
-        let duration = metrics.map(|metrics| (metrics.duration.clone(), shared));
-        Self { context, duration }
+        let measurement = metrics.map(|metrics| (metrics.clone(), shared));
+        Self {
+            context,
+            measurement,
+        }
     }
 
     /// Records the request, and ends the span now, although tasks that the handler has started
@@ -374,9 +386,9 @@ impl RequestTelemetry {
             span.set_attribute(attribute.clone());
         }
         span.end();
-        if let Some((histogram, mut labels)) = self.duration.take() {
+        if let Some((metrics, mut labels)) = self.measurement.take() {
             labels.extend(outcome);
-            histogram.record(duration.as_secs_f64(), &labels);
+            metrics.record(duration, &labels);
         }
     }
 }

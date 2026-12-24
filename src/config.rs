@@ -231,7 +231,7 @@ fn parse_endpoint(value: &str) -> Option<String> {
     if value.contains(['?', '#']) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
         return None;
     }
-    // What the exporter will use, because a URL has a maximum length.
+    // The longest URL that the exporters will use, because a URL has a maximum length.
     telemetry::metrics_url(value).parse::<Uri>().ok()?;
     let authority = rest.split('/').next()?;
     let (host, port) = match authority.strip_prefix('[') {
