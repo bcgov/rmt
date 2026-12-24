@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally, and [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. Later milestones are listed in the [roadmap](#roadmap).
+The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -595,7 +595,7 @@ make docker-build PLATFORM=linux/arm64
 
 ### Docker Compose
 
-`make up` builds the image and starts it in the background, with the same settings as `make run`, except for the two below that the container needs to be different. `make down` stops and removes it. Both work without a `.env`.
+`make up` builds the image and starts it in the background, with the same settings as `make run`, except for `HTTP_HOST` and `OTEL_EXPORTER_OTLP_ENDPOINT`, which the container needs to be different. `make down` stops and removes it. Both work without a `.env`.
 
 ```sh
 make up
@@ -729,7 +729,7 @@ Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible
 
 - [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml` on first use.
 - A C linker and GNU Make.
-- Docker with the Compose plugin, only for the [container image](#container-image) and its tests.
+- Docker with the Compose plugin, only for the [container image](#container-image), its tests and the [local collector](#local-collector).
 - [cargo-deny](https://embarkstudios.github.io/cargo-deny/), for `make check`:
 
   ```sh
