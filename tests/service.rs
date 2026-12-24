@@ -1132,14 +1132,26 @@ fn spans_that_do_not_fit_in_the_queue_are_dropped_without_delaying_requests() {
 #[test]
 fn a_flush_that_the_collector_rejects_is_logged() {
     let collector = Collector::start();
-    collector.answer_partial_success(1, "too old");
+    // A collector can quote what it rejects, such as a span's `tracestate`.
+    collector.answer_partial_success(1, "invalid state vendor=state-marker");
 
     let (_, lines) = serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
 
-    assert_flush_failed(&lines, "rejected 1");
-    assert_flush_failed(&lines, "too old");
+    assert_flush_failed(&lines, "the collector rejected 1 ");
+    assert!(!format!("{lines:?}").contains("state-marker"), "{lines:?}");
     // Once for each signal: a partial success is not retried.
     assert_eq!(collector.exports().len(), 2);
+}
+
+/// Such as a page from a proxy that sends exports to a user interface.
+#[test]
+fn a_response_that_cannot_be_read_is_a_failed_export() {
+    let collector = Collector::start();
+    collector.answer_with("<html>wrong endpoint</html>");
+
+    let (_, lines) = serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
+
+    assert_flush_failed(&lines, "could not be read");
 }
 
 /// Takes about 15 seconds, because spans are sent every 5.

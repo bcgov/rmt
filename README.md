@@ -455,7 +455,7 @@ The service starts, `/readyz` succeeds and requests are served as usual, whether
 
 However long an outage lasts, it is two lines in the [logs](#logging). A shutdown during one also logs [`telemetry flush failed`](#graceful-shutdown).
 
-1. `telemetry export failed`, at `WARN`, with the reason in `error`. It is written when an export fails after a success, or when the first one fails. A collector that accepts an export but reports that it rejected some of it has failed it too. Each attempt can take up to 10 seconds, and retries can make one export take up to 20.
+1. `telemetry export failed`, at `WARN`, with the reason in `error`. It is written when an export fails after a success, or when the first one fails. An export also fails if the collector answers with success but reports that it rejected some of it, or with a body that is not an OTLP response. For a rejection, `error` has only the count: the collector's message can quote what you sent, so look for it in the collector's logs. Each attempt can take up to 10 seconds, and retries can make one export take up to 20.
 2. `telemetry export recovered`, at `INFO`, when an export next succeeds.
 
 Nothing is logged until something is sent, so a service that has had no requests says nothing about its collector. Traces and metrics share these lines. A collector that accepts one of them and always rejects the other, such as one that takes only traces, therefore logs both lines again and again.

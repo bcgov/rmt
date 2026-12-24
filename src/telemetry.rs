@@ -83,6 +83,8 @@ const QUEUE_SIZE: usize = 2048;
 const BATCH_SIZE: usize = 512;
 /// The most bytes read of a collector's response, which should be nearly empty.
 const RESPONSE_LIMIT: usize = 64 * 1024;
+/// What is logged for a response that is not OTLP, such as a web page.
+const UNREADABLE: &str = "the collector's response could not be read";
 /// The most bytes of a text that the client chose, such as the path. Bounds the memory of spans
 /// that wait while the collector is down.
 const TEXT_LIMIT: usize = 1024;
@@ -350,33 +352,29 @@ impl HttpClient for ExportClient {
     }
 }
 
-/// What a response to an export of traces rejected, if anything. A response that cannot be read
-/// rejects nothing, as the library sees it.
+/// Why a successful response to an export of traces still means that it failed, if it does.
 fn rejected_spans(body: &[u8]) -> Option<String> {
-    let partial = ExportTraceServiceResponse::decode(body)
-        .ok()?
-        .partial_success?;
-    rejection(partial.rejected_spans, "spans", &partial.error_message)
+    let Ok(response) = ExportTraceServiceResponse::decode(body) else {
+        return Some(UNREADABLE.to_owned());
+    };
+    rejection(response.partial_success?.rejected_spans, "spans")
 }
 
 /// The same as [`rejected_spans`], for metrics.
 fn rejected_data_points(body: &[u8]) -> Option<String> {
-    let partial = ExportMetricsServiceResponse::decode(body)
-        .ok()?
-        .partial_success?;
+    let Ok(response) = ExportMetricsServiceResponse::decode(body) else {
+        return Some(UNREADABLE.to_owned());
+    };
     rejection(
-        partial.rejected_data_points,
+        response.partial_success?.rejected_data_points,
         "data points",
-        &partial.error_message,
     )
 }
 
-/// A response with a message but nothing rejected is only a warning.
-fn rejection(rejected: i64, items: &str, message: &str) -> Option<String> {
-    (rejected > 0).then(|| {
-        let message = cut_off(message);
-        format!("the collector rejected {rejected} {items}: {message}")
-    })
+/// Nothing rejected is a success, even with a warning in the message.
+fn rejection(rejected: i64, items: &str) -> Option<String> {
+    // Without the collector's message, which can quote what it rejected, such as `tracestate`.
+    (rejected > 0).then(|| format!("the collector rejected {rejected} {items}"))
 }
 
 /// The least severe spans that are exported, whatever `LOG_LEVEL` is.

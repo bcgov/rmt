@@ -27,12 +27,19 @@ pub struct Collector {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<Export>>>,
     /// Locked while no request is to be answered.
-    answer: Arc<Mutex<PartialSuccess>>,
+    answer: Arc<Mutex<Answer>>,
 }
 
-/// How many items each answer says were rejected, and its message. `None` accepts everything
-/// without a word.
-type PartialSuccess = Option<(i64, &'static str)>;
+/// What the body of each answer says. `None` accepts everything without a word.
+type Answer = Option<Body>;
+
+#[derive(Clone, Copy)]
+enum Body {
+    /// How many items were rejected, and the message.
+    PartialSuccess(i64, &'static str),
+    /// Sent as it is, although it is no OTLP response.
+    Other(&'static str),
+}
 
 /// One OTLP request, as it arrived.
 #[derive(Clone)]
@@ -76,7 +83,12 @@ impl Collector {
 
     /// From now on, answers with a partial success.
     pub fn answer_partial_success(&self, rejected: i64, message: &'static str) {
-        *self.answer.lock().unwrap() = Some((rejected, message));
+        *self.answer.lock().unwrap() = Some(Body::PartialSuccess(rejected, message));
+    }
+
+    /// From now on, answers with `body`, still with status 200.
+    pub fn answer_with(&self, body: &'static str) {
+        *self.answer.lock().unwrap() = Some(Body::Other(body));
     }
 
     /// What to set `OTEL_EXPORTER_OTLP_ENDPOINT` to.
@@ -133,7 +145,7 @@ impl Collector {
 }
 
 /// Serves requests until the client closes the connection.
-fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answer: &Mutex<PartialSuccess>) {
+fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answer: &Mutex<Answer>) {
     let mut reader = BufReader::new(connection);
     loop {
         let mut head = String::new();
@@ -158,9 +170,9 @@ fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answer: &Mutex<Pa
         let signal = path.clone();
         received.lock().unwrap().push(Export { path, head, body });
 
-        let partial_success = *answer.lock().unwrap();
+        let answer = *answer.lock().unwrap();
         // An empty body is a valid OTLP response, in which nothing was rejected.
-        let body = partial_success.map_or_else(Vec::new, |partial| encode(&signal, partial));
+        let body = answer.map_or_else(Vec::new, |body| encode(&signal, body));
         let mut response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\n\
              Content-Length: {}\r\n\r\n",
@@ -174,8 +186,12 @@ fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answer: &Mutex<Pa
     }
 }
 
-/// The response of the signal at `path`, with a partial success.
-fn encode(path: &str, (rejected, message): (i64, &str)) -> Vec<u8> {
+/// The body of a response of the signal at `path`.
+fn encode(path: &str, body: Body) -> Vec<u8> {
+    let (rejected, message) = match body {
+        Body::PartialSuccess(rejected, message) => (rejected, message),
+        Body::Other(body) => return body.into(),
+    };
     let error_message = message.to_owned();
     if path.ends_with("/v1/traces") {
         ExportTraceServiceResponse {
