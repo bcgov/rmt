@@ -122,22 +122,23 @@ where
     let fields = json.inner_layer_mut();
     fields.add_static_field("service", env!("CARGO_PKG_NAME").into());
     fields.add_from_span("request_id", |span| {
-        kept::<RequestIds, _>(span).map(|ids| ids.request_id)
+        kept(span, |ids: &RequestIds| ids.request_id.clone())
     });
     fields.add_from_span("correlation_id", |span| {
-        kept::<RequestIds, _>(span).map(|ids| ids.correlation_id)
+        kept(span, |ids: &RequestIds| ids.correlation_id.clone())
     });
     fields.add_from_span("trace_id", |span| {
-        kept::<TraceIds, _>(span).map(|ids| ids.trace_id)
+        kept(span, |ids: &TraceIds| ids.trace_id.clone())
     });
     fields.add_from_span("span_id", |span| {
-        kept::<TraceIds, _>(span).map(|ids| ids.span_id)
+        kept(span, |ids: &TraceIds| ids.span_id.clone())
     });
 
-    // Also lets exported spans through that are less severe than `level`. They must lead to their
-    // request's IDs, because a task that continues one has no other link to them.
+    // With a tracer, exactly the exported spans, whatever `level` is. Less severe ones must stay
+    // disabled: a task that continued one would lose its request's trace, because that span is
+    // not part of it. Lines inside them still have the IDs, from the request's span.
     let span_level = match tracer {
-        Some(_) => level.max(telemetry::SPAN_LEVEL),
+        Some(_) => telemetry::SPAN_LEVEL,
         None => level,
     };
     let enabled = filter_fn(move |metadata| {
@@ -148,7 +149,7 @@ where
         };
         *metadata.level() <= least_severe
     })
-    .with_max_level_hint(span_level);
+    .with_max_level_hint(level.max(span_level));
 
     tracing_subscriber::registry()
         .with(tracer.map(telemetry::layer))
@@ -184,11 +185,12 @@ fn keep_in<T: Send + Sync + 'static>(span: &Span, value: T) {
     });
 }
 
-fn kept<T, S>(span: &SpanRef<'_, S>) -> Option<T>
+/// Reads with `read` what [`keep_in`] stored in `span` or a span around it.
+fn kept<T, S>(span: &SpanRef<'_, S>, read: impl Fn(&T) -> String) -> Option<String>
 where
-    T: Clone + 'static,
+    T: 'static,
     S: for<'a> LookupSpan<'a>,
 {
     span.scope()
-        .find_map(|span| span.extensions().get::<T>().cloned())
+        .find_map(|span| span.extensions().get::<T>().map(&read))
 }

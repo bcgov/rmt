@@ -613,6 +613,19 @@ mod tests {
                     }),
                 )
                 .route(
+                    "/spawn-in-debug-span",
+                    get(|| async {
+                        async {
+                            let task = async { tracing::info_span!("spawned").in_scope(|| {}) };
+                            tokio::spawn(task.instrument(tracing::Span::current()))
+                                .await
+                                .unwrap();
+                        }
+                        .instrument(tracing::debug_span!("internal"))
+                        .await
+                    }),
+                )
+                .route(
                     "/spawn",
                     get(|| async {
                         let task = std::future::pending::<()>();
@@ -1542,6 +1555,34 @@ mod tests {
         assert_eq!(measured.series().len(), 1);
     }
 
+    /// The task captures the current span, so a span that is not exported must never be it.
+    #[tokio::test]
+    async fn a_task_spawned_in_a_less_severe_span_stays_in_the_trace_of_its_request() {
+        for level in [Level::INFO, Level::DEBUG, Level::TRACE] {
+            for (flags, names) in [
+                ("00", &[][..]),
+                ("01", &["spawned", "GET /spawn-in-debug-span"]),
+            ] {
+                let (_logs, spans) = Logs::capture_with_spans(level);
+                let parent = format!("00-{TRACE_ID}-{PARENT_ID}-{flags}");
+                let request = traced_request("/spawn-in-debug-span", &[("traceparent", &parent)]);
+
+                send(router_with_test_routes(), request).await;
+
+                let spans = spans.take();
+                let exported: Vec<_> = spans.iter().map(|span| &*span.name).collect();
+                assert_eq!(exported, names, "{level} {flags}");
+                if let [task, server] = &spans[..] {
+                    assert_eq!(
+                        task.parent_span_id,
+                        server.span_context.span_id(),
+                        "{level}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn every_line_of_a_traced_request_has_the_ids_of_its_span() {
         let _reporting = PanicReporting::start();
@@ -1629,7 +1670,15 @@ mod tests {
         let members: Vec<_> = (0..200).map(|number| format!("v{number}=a")).collect();
         let long = members.join(",");
 
-        for (states, expected) in [(vec!["a=1", "b=2"], "a=1,b=2"), (vec![long.as_str()], "")] {
+        for (states, expected) in [
+            (vec!["a=1", "b=2"], "a=1,b=2"),
+            // The library rejects a system ID of 14 characters, although W3C allows it, and an
+            // entry without a value. Neither takes the others with it.
+            (vec!["a=1,t@abcdefghijklm=2"], "a=1,t@abcdefghijklm=2"),
+            (vec!["a=1, t@abcdefghijklmn=2 , c=3"], "a=1,c=3"),
+            (vec!["broken,b=2"], "b=2"),
+            (vec![long.as_str()], ""),
+        ] {
             let mut headers = vec![("traceparent", parent.as_str())];
             headers.extend(states.iter().map(|&state| ("tracestate", state)));
 

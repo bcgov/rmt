@@ -2,7 +2,7 @@
 //!
 //! Handlers need nothing from here: spans that they create with `tracing` are exported too.
 
-use std::{collections::HashMap, mem::ManuallyDrop, thread, time::Duration};
+use std::{collections::HashMap, mem::ManuallyDrop, str::FromStr, thread, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -19,7 +19,7 @@ use opentelemetry::{
     Context, KeyValue,
     metrics::{Histogram, MeterProvider},
     propagation::TextMapPropagator,
-    trace::{Status, TraceContextExt, TracerProvider},
+    trace::{Status, TraceContextExt, TraceState, TracerProvider},
 };
 use opentelemetry_http::{HttpClient, HttpError};
 use opentelemetry_otlp::{
@@ -430,7 +430,15 @@ fn caller_context(headers: &HeaderMap) -> Option<Context> {
         .iter()
         .map(HeaderValue::to_str)
         .collect();
-    let state = state.unwrap_or_default().join(",");
+    // One member at a time, because the library rejects the whole list for one that it cannot
+    // read, including some that W3C allows.
+    let state = state
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|header| header.split(','))
+        .filter(|member| TraceState::from_str(member).is_ok())
+        .collect::<Vec<_>>()
+        .join(",");
     // Kept with each waiting span, so bounded like the other text of a client.
     if state.len() <= TEXT_LIMIT {
         carrier.insert("tracestate".to_owned(), state);

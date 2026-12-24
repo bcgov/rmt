@@ -411,10 +411,10 @@ let span = tracing::info_span!("load order", order = id);
 let order = load_order(id).instrument(span).await?;
 ```
 
-- Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. Do not name a less severe span as the `parent:` of one: it would start a trace of its own.
+- Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. With telemetry on, less severe ones are disabled, so log lines inside them still have the request's IDs, but `Span::current()` is the span around them. Do not name one as the `parent:` of a span: it would start a trace of its own, even for a request that is not sampled.
 - Log lines are not copied into the trace.
 - A span never has the query string, a header other than a valid correlation ID and the [trace context](#trace-context), the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
-- A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace.
+- A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace. Without it, they start a trace of their own, and are exported even if the request is [not sampled](#trace-context).
 
 #### Trace context
 
@@ -423,9 +423,9 @@ A request with a valid `traceparent` header, as [W3C Trace Context](https://www.
 | Request | What happens |
 |---|---|
 | No `traceparent`, an invalid one or more than one | It starts a new trace. The request does not fail, and nothing is logged about the header. |
-| Its `traceparent` says that the caller is not sampled | No span is exported, including your own. It is still in the [metrics](#metrics), and its [log lines](#logging) have the IDs. |
+| Its `traceparent` says that the caller is not sampled | No span is exported, including your own in the request's trace. It is still in the [metrics](#metrics), and its [log lines](#logging) have the IDs. |
 
-- `tracestate` is sent to the collector with the span, and is never logged. It is dropped if it is over 1024 bytes, and only its first 32 members are kept.
+- `tracestate` is sent to the collector with the span, and is never logged. Only its first 32 members are kept, and it is dropped if they are over 1024 bytes. The OpenTelemetry library cannot read every entry that W3C allows, such as a key with 14 characters after `@`: such an entry is left out, and the others are kept.
 - `baggage` is ignored.
 - Any client can send these headers, and so choose a trace ID or keep its request out of the traces. Remove them at a proxy if your clients are not trusted.
 - The service does not add them to responses, or to requests that it sends.
