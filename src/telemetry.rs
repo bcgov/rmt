@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use axum::{
     body::Bytes,
     extract::{MatchedPath, Request},
-    http::{self, Method, StatusCode, Version},
+    http::{self, HeaderValue, Method, StatusCode, Version, header},
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::{
@@ -52,6 +52,9 @@ const QUEUE_SIZE: usize = 2048;
 const BATCH_SIZE: usize = 512;
 /// The most bytes read of a collector's response, which should be nearly empty.
 const RESPONSE_LIMIT: usize = 64 * 1024;
+/// The most bytes of a text that the client chose, such as the path. Bounds the memory of spans
+/// that wait while the collector is down.
+const TEXT_LIMIT: usize = 1024;
 
 /// The running export of traces.
 pub struct Telemetry {
@@ -62,7 +65,7 @@ impl Telemetry {
     /// Exports to the collector at `endpoint`, which must be valid. Does not connect to it yet.
     ///
     /// The library reads `OTEL_*` variables for anything that is not set here, so set everything
-    /// that it allows. It always adds the headers in `OTEL_EXPORTER_OTLP_HEADERS`.
+    /// that it allows. [`ExportClient`] removes the headers that they add.
     pub fn start(endpoint: &str) -> Self {
         let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
         let exporter = SpanExporter::builder()
@@ -150,8 +153,15 @@ impl ExportClient {
 impl HttpClient for ExportClient {
     async fn send_bytes(
         &self,
-        request: http::Request<Bytes>,
+        mut request: http::Request<Bytes>,
     ) -> Result<http::Response<Bytes>, HttpError> {
+        // The library adds the headers in `OTEL_EXPORTER_OTLP_HEADERS`, which can replace its own.
+        let headers = request.headers_mut();
+        headers.clear();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
         let exchange = async {
             let response = self.client.request(request.map(Full::new)).await?;
             let (parts, body) = response.into_parts();
@@ -205,7 +215,7 @@ impl RequestTrace {
             KeyValue::new("http.request.method", method.unwrap_or("_OTHER")),
             KeyValue::new("url.scheme", "http"),
             // Without the query string, which may hold secrets.
-            KeyValue::new("url.path", request.uri().path().to_owned()),
+            KeyValue::new("url.path", cut_off(request.uri().path())),
             KeyValue::new("request_id", ids.request_id.clone()),
             KeyValue::new("correlation_id", ids.correlation_id.clone()),
         ];
@@ -214,7 +224,7 @@ impl RequestTrace {
             attributes.push(KeyValue::new("http.route", route.to_owned()));
         }
         if method.is_none() {
-            let original = request.method().to_string();
+            let original = cut_off(request.method().as_str());
             attributes.push(KeyValue::new("http.request.method_original", original));
         }
         if let Some(version) = protocol_version(request.version()) {
@@ -254,6 +264,10 @@ fn known_method(method: &Method) -> Option<&'static str> {
         "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE",
     ];
     KNOWN.into_iter().find(|known| method == known)
+}
+
+fn cut_off(text: &str) -> String {
+    text[..text.floor_char_boundary(TEXT_LIMIT)].to_owned()
 }
 
 fn protocol_version(version: Version) -> Option<&'static str> {

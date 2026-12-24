@@ -1069,6 +1069,23 @@ mod tests {
         }
     }
 
+    /// Many spans can wait for a collector that is down, so a client must not choose their size.
+    #[tokio::test]
+    async fn long_paths_and_methods_are_cut_off_in_a_span() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        // `é` has two bytes, and the slash makes the limit fall inside one.
+        let path = format!("/{}", "é".repeat(10_000));
+        let method = "X".repeat(100_000);
+
+        send(router(), request(&method, &path)).await;
+
+        let span = spans.take_one();
+        let recorded = attribute(&span, "url.path").unwrap();
+        assert_eq!(recorded, format!("/{}", "é".repeat(511)));
+        let original = attribute(&span, "http.request.method_original").unwrap();
+        assert_eq!(original, "X".repeat(1024));
+    }
+
     #[tokio::test]
     async fn only_server_errors_and_cancelled_requests_are_errors_in_a_trace() {
         let (_logs, spans) = Logs::capture_with_spans(Level::INFO);

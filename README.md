@@ -361,7 +361,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make run
 - Spans are sent every 5 seconds, or sooner if 512 are waiting. At most 2048 wait: more are dropped.
 - A collector that is down or slow does not affect requests. At a shutdown, it can [delay the exit](#graceful-shutdown) by up to 5 seconds.
 - Exports ignore proxy variables such as `HTTP_PROXY`.
-- Other `OTEL_*` variables are unsupported. Most have no effect, but the OpenTelemetry library still adds the headers in `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` to every export.
+- Other `OTEL_*` variables are unsupported and do not change what is exported.
 
 Every export names the service that sent it:
 
@@ -379,11 +379,11 @@ Every request has one server span, except [health checks](#health-checks). It is
 | Attribute | Value |
 |---|---|
 | `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know. The span's name then has `HTTP` instead. |
-| `http.request.method_original` | The real method, only if the other is `_OTHER` |
+| `http.request.method_original` | The first 1024 bytes of the real method, only if the other is `_OTHER` |
 | `http.route` | The route's pattern. Absent if no route matches. |
 | `http.response.status_code` | The status. Absent if the request was cancelled. |
 | `error.type` | Only for the failures in the next table |
-| `url.path` | The real path, without the query string |
+| `url.path` | The first 1024 bytes of the real path, without the query string |
 | `url.scheme` | Always `http`, also behind a proxy that handles TLS |
 | `network.protocol.version` | `1.1` or `1.0` |
 | `request_id`, `correlation_id` | The [IDs](#request-and-correlation-ids) in the logs and the response |
@@ -401,7 +401,7 @@ let span = tracing::info_span!("load order", order = id);
 let order = load_order(id).instrument(span).await?;
 ```
 
-- Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is.
+- Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. Do not name a less severe span as the `parent:` of one: it would start a trace of its own.
 - Log lines are not copied into the trace.
 - Every request starts a new trace. A `traceparent` header from the caller is ignored for now.
 - A span never has the query string, a header other than a valid correlation ID, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.

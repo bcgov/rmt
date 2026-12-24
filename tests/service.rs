@@ -714,6 +714,10 @@ fn other_telemetry_and_proxy_variables_have_no_effect() {
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
             ("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip"),
             ("OTEL_EXPORTER_OTLP_TIMEOUT", "0"),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "x-other=header-marker,content-type=header-marker",
+            ),
             ("OTEL_SDK_DISABLED", "true"),
             ("OTEL_TRACES_SAMPLER", "always_off"),
             ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "0"),
@@ -736,6 +740,12 @@ fn other_telemetry_and_proxy_variables_have_no_effect() {
     assert_eq!(attribute(&spans[0].attributes, "url.path").unwrap(), "/");
     let resource = collector.resource_spans().remove(0).resource.unwrap();
     assert!(!format!("{resource:?}").contains("other"), "{resource:?}");
+    let head = collector.exports().remove(0).head.to_lowercase();
+    assert!(!head.contains("marker"), "{head}");
+    assert!(
+        head.contains("content-type: application/x-protobuf\r\n"),
+        "{head}"
+    );
 }
 
 /// The tests in `src/main.rs` cover a handler that fails or logs, which no route of the program
