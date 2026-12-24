@@ -11,9 +11,12 @@ RUN pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml); \
     fi
 # The cache can hold a build of other sources that is newer than these files, such as one from
 # another branch. Cargo compares times, so without `touch` it could reuse that program.
+# `cargo install --locked` updates a lock file that does not match Cargo.toml, so `cargo metadata`,
+# which fails instead, runs first.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
     find src -type f -exec touch {} + \
+    && cargo metadata --locked --format-version 1 >/dev/null \
     && cargo install --locked --path . --root /out --no-track \
     && mv /out/bin/* /service
 

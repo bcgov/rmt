@@ -3,8 +3,9 @@
 # Keep in step with .gitea/workflows/ci.yaml and README.md.
 CARGO_DENY_VERSION := 0.22.3
 
-# The image is named after the package, so renaming the template renames it too.
-IMAGE := $(shell sed -n 's/^name = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1)
+# The image is named after the package, so renaming the template renames it too. Docker allows
+# only lower case.
+IMAGE := $(shell sed -n 's/^name = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1 | tr '[:upper:]' '[:lower:]')
 IMAGE_ID_FILE := target/docker-image-id
 
 .PHONY: run test lint deny check docker-build test-integration

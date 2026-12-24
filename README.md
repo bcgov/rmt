@@ -403,7 +403,7 @@ Add the ones your service needs, in a proxy or in the service itself.
 
 ## Container image
 
-`make docker-build` builds a small image of the service for your machine's architecture, named after the Cargo package. It needs Docker with BuildKit, the default builder since Docker 23:
+`make docker-build` builds a small image of the service for your machine's architecture, named after the Cargo package in lower case. Docker does not allow a package name that starts or ends with `-` or `_`, or that contains `-_`, `_-` or `___`. The build needs Docker with BuildKit, the default builder since Docker 23:
 
 ```sh
 make docker-build
@@ -421,6 +421,7 @@ docker run --rm -p 127.0.0.1:8080:8080 rmt
 - `docker stop` allows 10 seconds by default, less than the default shutdown timeout. See [choosing the shutdown timeout](#choosing-the-shutdown-timeout).
 - Every build checks for newer base images, to get their security fixes. Two builds of one commit can therefore differ.
 - The Rust version is in both `rust-toolchain.toml` and `Dockerfile`. Change them together: the build fails if they differ.
+- The build fails if `Cargo.lock` does not match `Cargo.toml`.
 - Compiled dependencies are kept in Docker's build cache, so a change to the source recompiles only the service.
 - `.dockerignore` lists the only files that a build can read. Add to it anything else that the program is compiled from, such as `build.rs`.
 - Do not set `panic = "abort"` in `Cargo.toml`. A [panic in a handler](#panics) would then stop the service instead of returning a 500.
