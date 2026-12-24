@@ -453,7 +453,7 @@ There is one metric, OpenTelemetry's standard histogram `http.server.request.dur
 
 The service starts, `/readyz` succeeds and requests are served as usual, whether the collector is down, rejects exports or accepts connections and never answers.
 
-An outage is two lines in the [logs](#logging), however long it lasts:
+However long an outage lasts, it is two lines in the [logs](#logging). A shutdown during one also logs [`telemetry flush failed`](#graceful-shutdown).
 
 1. `telemetry export failed`, at `WARN`, with the reason in `error`. It is written when an export fails after a success, or when the first one fails. An export is tried for up to 10 seconds.
 2. `telemetry export recovered`, at `INFO`, when an export next succeeds.

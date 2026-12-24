@@ -188,14 +188,16 @@ impl Running {
         assert!(status.success(), "{status}");
     }
 
-    /// Waits for the line, which must be the next one.
-    fn wait_for_line(&mut self, message: &str) {
+    /// Waits for the line, which must be the next one, and returns it.
+    fn wait_for_line(&mut self, message: &str) -> Value {
         let line = self.stdout.recv_timeout(EXIT_TIMEOUT).unwrap();
         assert!(
             line.contains(&format!(r#""message":"{message}""#)),
             "{line}"
         );
+        let value = serde_json::from_str(&line).unwrap();
         self.read.push(line);
+        value
     }
 
     /// Waits until the service exits by itself. Returns its exit code, which is `None` if a
@@ -1079,8 +1081,7 @@ fn an_outage_is_logged_once_when_it_starts_and_once_when_it_ends() {
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     running.wait_for_line("request");
     running.wait_for_line("request");
-    running.wait_for_line("telemetry export failed");
-    let failure = running.read.last().unwrap().clone();
+    let failure = running.wait_for_line("telemetry export failed");
     // A second export fails too, without a line.
     assert_greeting(&send(service, GET_ROOT).unwrap());
     running.wait_for_line("request");
@@ -1089,8 +1090,7 @@ fn an_outage_is_logged_once_when_it_starts_and_once_when_it_ends() {
     let collector = Collector::serve_on(TcpListener::bind(address).unwrap());
     assert_greeting(&send(service, GET_ROOT).unwrap());
     running.wait_for_line("request");
-    running.wait_for_line("telemetry export recovered");
-    let recovery = running.read.last().unwrap().clone();
+    let recovery = running.wait_for_line("telemetry export recovered");
     running.signal("TERM");
 
     let (code, lines) = running.wait_for_exit();
@@ -1100,11 +1100,9 @@ fn an_outage_is_logged_once_when_it_starts_and_once_when_it_ends() {
         ["shutting down", "stopped"]
     );
     assert!(!collector.spans().is_empty());
-    let failure: Value = serde_json::from_str(&failure).unwrap();
     assert_eq!(failure["level"], "WARN");
     let error = failure["error"].as_str().unwrap();
     assert!(error.contains("refused"), "{error}");
-    let recovery: Value = serde_json::from_str(&recovery).unwrap();
     assert_eq!(recovery["level"], "INFO");
 }
 
