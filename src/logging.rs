@@ -21,6 +21,15 @@ pub struct RequestIds {
     pub correlation_id: String,
 }
 
+/// The IDs on every line written during a traced request. See "Trace ID" in `GLOSSARY.md`.
+#[derive(Clone)]
+pub struct TraceIds {
+    /// In lower-case hex, as is `span_id`.
+    pub trace_id: String,
+    /// The request's server span, not a span inside it.
+    pub span_id: String,
+}
+
 /// Logs everything up to `level`, from the service and its libraries, as flat JSON on stdout.
 /// Gives spans to `tracer`, if there is one.
 ///
@@ -113,16 +122,23 @@ where
     let fields = json.inner_layer_mut();
     fields.add_static_field("service", env!("CARGO_PKG_NAME").into());
     fields.add_from_span("request_id", |span| {
-        request_ids(span).map(|ids| ids.request_id)
+        kept(span, |ids: &RequestIds| ids.request_id.clone())
     });
     fields.add_from_span("correlation_id", |span| {
-        request_ids(span).map(|ids| ids.correlation_id)
+        kept(span, |ids: &RequestIds| ids.correlation_id.clone())
+    });
+    fields.add_from_span("trace_id", |span| {
+        kept(span, |ids: &TraceIds| ids.trace_id.clone())
+    });
+    fields.add_from_span("span_id", |span| {
+        kept(span, |ids: &TraceIds| ids.span_id.clone())
     });
 
-    // Also lets exported spans through that are less severe than `level`. They must lead to their
-    // request's IDs, because a task that continues one has no other link to them.
+    // With a tracer, exactly the exported spans, whatever `level` is. Less severe ones must stay
+    // disabled: a task that continued one would lose its request's trace, because that span is
+    // not part of it. Lines inside them still have the IDs, from the request's span.
     let span_level = match tracer {
-        Some(_) => level.max(telemetry::SPAN_LEVEL),
+        Some(_) => telemetry::SPAN_LEVEL,
         None => level,
     };
     let enabled = filter_fn(move |metadata| {
@@ -133,7 +149,7 @@ where
         };
         *metadata.level() <= least_severe
     })
-    .with_max_level_hint(span_level);
+    .with_max_level_hint(level.max(span_level));
 
     tracing_subscriber::registry()
         .with(tracer.map(telemetry::layer))
@@ -148,18 +164,33 @@ where
 pub fn request_span(ids: RequestIds) -> Span {
     // At any other level, a less verbose `LOG_LEVEL` would disable the span and lose the IDs.
     let span = tracing::error_span!("request", otel.kind = "server");
+    keep_in(&span, ids);
+    span
+}
+
+/// Adds `ids` to every line written inside `span`, which [`request_span`] has made.
+pub fn add_trace_ids(span: &Span, ids: TraceIds) {
+    keep_in(span, ids);
+}
+
+/// Stores `value` in `span`, for [`kept`] to find from any span inside it.
+fn keep_in<T: Send + Sync + 'static>(span: &Span, value: T) {
     span.with_subscriber(|(id, dispatch)| {
         if let Some(span) = dispatch
             .downcast_ref::<Registry>()
             .and_then(|registry| registry.span(id))
         {
-            span.extensions_mut().insert(ids);
+            span.extensions_mut().insert(value);
         }
     });
-    span
 }
 
-fn request_ids<S: for<'a> LookupSpan<'a>>(span: &SpanRef<'_, S>) -> Option<RequestIds> {
+/// Reads with `read` what [`keep_in`] stored in `span` or a span around it.
+fn kept<T, S>(span: &SpanRef<'_, S>, read: impl Fn(&T) -> String) -> Option<String>
+where
+    T: 'static,
+    S: for<'a> LookupSpan<'a>,
+{
     span.scope()
-        .find_map(|span| span.extensions().get::<RequestIds>().cloned())
+        .find_map(|span| span.extensions().get::<T>().map(&read))
 }

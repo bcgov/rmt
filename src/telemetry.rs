@@ -2,13 +2,13 @@
 //!
 //! Handlers need nothing from here: spans that they create with `tracing` are exported too.
 
-use std::{mem::ManuallyDrop, thread, time::Duration};
+use std::{collections::HashMap, mem::ManuallyDrop, str::FromStr, thread, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
     body::Bytes,
     extract::{MatchedPath, Request},
-    http::{self, HeaderValue, Method, StatusCode, Version, header},
+    http::{self, HeaderMap, HeaderValue, Method, StatusCode, Version, header},
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::{
@@ -18,7 +18,8 @@ use hyper_util::{
 use opentelemetry::{
     Context, KeyValue,
     metrics::{Histogram, MeterProvider},
-    trace::{Status, TraceContextExt, TracerProvider},
+    propagation::TextMapPropagator,
+    trace::{Status, TraceContextExt, TraceState, TracerProvider},
 };
 use opentelemetry_http::{HttpClient, HttpError};
 use opentelemetry_otlp::{
@@ -27,6 +28,7 @@ use opentelemetry_otlp::{
 use opentelemetry_sdk::{
     Resource,
     metrics::{PeriodicReader, SdkMeterProvider, Temporality},
+    propagation::TraceContextPropagator,
     resource::TelemetryResourceDetector,
     trace::{
         BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracer, SdkTracerProvider, SpanLimits,
@@ -41,7 +43,11 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{Layer, filter::filter_fn, registry::LookupSpan};
 use uuid::Uuid;
 
-use crate::{health, logging::RequestIds};
+use crate::{
+    headers::single_value,
+    health,
+    logging::{RequestIds, TraceIds},
+};
 
 /// The longest that a shutdown waits for the collector.
 pub const FLUSH_LIMIT: Duration = Duration::from_secs(5);
@@ -329,6 +335,11 @@ impl RequestTelemetry {
         if let Some(route) = route {
             shared.push(KeyValue::new("http.route", route.to_owned()));
         }
+        // Before anything reads the span's context, which fixes its parent.
+        if let Some(caller) = caller_context(request.headers()) {
+            // Fails only if telemetry is off.
+            let _ = span.set_parent(caller);
+        }
         let context = span.context();
         if context.span().is_recording() {
             let mut name = method.unwrap_or("HTTP").to_owned();
@@ -357,6 +368,17 @@ impl RequestTelemetry {
             context,
             measurement,
         }
+    }
+
+    /// The IDs for the log lines of the request. `None` if telemetry is off or for a health
+    /// check. A request that is not sampled has them too.
+    pub fn trace_ids(&self) -> Option<TraceIds> {
+        let span = self.context.span();
+        let span = span.span_context();
+        span.is_valid().then(|| TraceIds {
+            trace_id: span.trace_id().to_string(),
+            span_id: span.span_id().to_string(),
+        })
     }
 
     /// Records the request, and ends the span now, although tasks that the handler has started
@@ -391,6 +413,53 @@ impl RequestTelemetry {
             metrics.record(duration, &labels);
         }
     }
+}
+
+/// The trace that the caller's `traceparent` and `tracestate` headers continue, as W3C Trace
+/// Context defines them. `None` starts a new trace. `baggage` is ignored.
+fn caller_context(headers: &HeaderMap) -> Option<Context> {
+    let parent = single_value(headers, "traceparent")?.to_str().ok()?;
+    if !is_well_formed(parent) {
+        return None;
+    }
+    let mut carrier = HashMap::from([("traceparent".to_owned(), parent.to_owned())]);
+    // Several `tracestate` headers are one list. All or nothing, so that no part of it is lost
+    // unnoticed.
+    let state: Result<Vec<_>, _> = headers
+        .get_all("tracestate")
+        .iter()
+        .map(HeaderValue::to_str)
+        .collect();
+    // One member at a time, because the library rejects the whole list for one that it cannot
+    // read, including some that W3C allows.
+    let state = state
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|header| header.split(','))
+        .filter(|member| TraceState::from_str(member).is_ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    // Kept with each waiting span, so bounded like the other text of a client.
+    if state.len() <= TEXT_LIMIT {
+        carrier.insert("tracestate".to_owned(), state);
+    }
+    let context = TraceContextPropagator::new().extract_with_context(&Context::new(), &carrier);
+    let valid = context.span().span_context().is_valid();
+    valid.then_some(context)
+}
+
+/// Whether the version, trace ID, parent ID and flags of a `traceparent` are lower-case hex
+/// digits of the right number, with nothing after them in version 00. The library does not check
+/// all of this: it reads shorter IDs, a `+`, an upper-case version and a trailing `-`.
+fn is_well_formed(traceparent: &str) -> bool {
+    let mut parts = traceparent.split('-');
+    let fields = [2, 32, 16, 2].into_iter().all(|length| {
+        parts.next().is_some_and(|part| {
+            part.len() == length && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    });
+    // Later versions may add fields.
+    fields && (!traceparent.starts_with("00-") || parts.next().is_none())
 }
 
 /// The method, if OpenTelemetry knows it. Others are only what a client made up.

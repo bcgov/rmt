@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{self, Error},
+    headers::single_value,
     logging::{self, RequestIds},
     telemetry::{Metrics, RequestTelemetry},
 };
@@ -40,6 +41,9 @@ pub async fn log_request(metrics: Option<Metrics>, request: Request, next: Next)
     } = ids.clone();
     let span = logging::request_span(ids.clone());
     let telemetry = RequestTelemetry::start(&span, &request, &ids, metrics.as_ref());
+    if let Some(trace_ids) = telemetry.trace_ids() {
+        logging::add_trace_ids(&span, trace_ids);
+    }
 
     let mut response = async {
         let mut line = RequestLine::start(&request, telemetry);
@@ -70,11 +74,7 @@ fn generate_id() -> String {
 
 /// The caller's correlation ID, if it sent exactly one and it is safe to log.
 fn accepted_correlation_id(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(X_CORRELATION_ID).iter();
-    let (Some(value), None) = (values.next(), values.next()) else {
-        return None;
-    };
-    let value = value.to_str().ok()?;
+    let value = single_value(headers, X_CORRELATION_ID)?.to_str().ok()?;
     let valid = (1..=128).contains(&value.len())
         && value
             .bytes()

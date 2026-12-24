@@ -1,6 +1,7 @@
 mod body_limit;
 mod config;
 mod error;
+mod headers;
 mod health;
 mod logging;
 mod request_log;
@@ -609,6 +610,19 @@ mod tests {
                         }
                         .instrument(tracing::info_span!("work"))
                         .await;
+                    }),
+                )
+                .route(
+                    "/spawn-in-debug-span",
+                    get(|| async {
+                        async {
+                            let task = async { tracing::info_span!("spawned").in_scope(|| {}) };
+                            tokio::spawn(task.instrument(tracing::Span::current()))
+                                .await
+                                .unwrap();
+                        }
+                        .instrument(tracing::debug_span!("internal"))
+                        .await
                     }),
                 )
                 .route(
@@ -1453,6 +1467,227 @@ mod tests {
         let seconds = measured.series()[0].seconds;
         assert!(seconds >= SHORT.as_secs_f64(), "{seconds}");
         assert!(seconds < LONG.as_secs_f64(), "{seconds}");
+    }
+
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const PARENT_ID: &str = "00f067aa0ba902b7";
+
+    fn traced_request(path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut request = Request::get(path);
+        for &(name, value) in headers {
+            request = request.header(name, value);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    fn is_hex_of_length(value: &Value, length: usize) -> bool {
+        value.as_str().is_some_and(|text| {
+            text.len() == length && text.bytes().all(|b| b"0123456789abcdef".contains(&b))
+        })
+    }
+
+    #[tokio::test]
+    async fn an_invalid_or_repeated_traceparent_starts_a_new_trace() {
+        let (logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let valid = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+        let invalid = [
+            "",
+            "garbage",
+            "00-1-1-01",
+            &format!("00-{TRACE_ID}-{PARENT_ID}"),
+            &format!("00-{TRACE_ID}-{PARENT_ID}-1"),
+            &format!("00-{TRACE_ID}-{PARENT_ID}-01-extra"),
+            &format!("00-{}-{PARENT_ID}-01", &TRACE_ID[1..]),
+            &format!("00-+{}-{PARENT_ID}-01", &TRACE_ID[1..]),
+            &format!("00-{TRACE_ID}-{}-01", &PARENT_ID[1..]),
+            &format!("00-{}-{PARENT_ID}-01", "0".repeat(32)),
+            &format!("00-{TRACE_ID}-{}-01", "0".repeat(16)),
+            &format!("00-{}-{PARENT_ID}-01", TRACE_ID.to_uppercase()),
+            &format!("0-{TRACE_ID}-{PARENT_ID}-01"),
+            &format!("ff-{TRACE_ID}-{PARENT_ID}-01"),
+            &format!("0A-{TRACE_ID}-{PARENT_ID}-01"),
+            &format!("00-{TRACE_ID}-{PARENT_ID}-01-"),
+        ]
+        .map(|value| vec![("traceparent", value.to_owned())]);
+        let repeated = vec![("traceparent", valid.clone()), ("traceparent", valid)];
+
+        for headers in invalid.into_iter().chain([repeated, Vec::new()]) {
+            let headers: Vec<_> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+
+            let response = send(router(), traced_request("/", &headers)).await;
+
+            assert_eq!(response.status(), 200, "{headers:?}");
+            let span = spans.take_one();
+            assert_ne!(span.span_context.trace_id().to_string(), TRACE_ID);
+            assert_eq!(span.parent_span_id, SpanId::INVALID, "{headers:?}");
+            logs.take();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_traceparent_of_a_later_version_is_continued() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let parent = format!("01-{TRACE_ID}-{PARENT_ID}-01-extra");
+
+        send(router(), traced_request("/", &[("traceparent", &parent)])).await;
+
+        assert_eq!(
+            spans.take_one().span_context.trace_id().to_string(),
+            TRACE_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsampled_request_has_no_span_but_has_the_ids_and_is_measured() {
+        let (logs, spans) = Logs::capture_with_spans(Level::TRACE);
+        let measured = Measured::start();
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-00");
+
+        let request = traced_request("/spans/42", &[("traceparent", &parent)]);
+        send(measured.router(), request).await;
+
+        assert!(spans.take().is_empty());
+        for line in logs.take() {
+            assert_eq!(line["trace_id"], TRACE_ID, "{line}");
+            assert!(is_hex_of_length(&line["span_id"], 16), "{line}");
+            assert_ne!(line["span_id"], PARENT_ID, "{line}");
+        }
+        assert_eq!(measured.series().len(), 1);
+    }
+
+    /// The task captures the current span, so a span that is not exported must never be it.
+    #[tokio::test]
+    async fn a_task_spawned_in_a_less_severe_span_stays_in_the_trace_of_its_request() {
+        for level in [Level::INFO, Level::DEBUG, Level::TRACE] {
+            for (flags, names) in [
+                ("00", &[][..]),
+                ("01", &["spawned", "GET /spawn-in-debug-span"]),
+            ] {
+                let (_logs, spans) = Logs::capture_with_spans(level);
+                let parent = format!("00-{TRACE_ID}-{PARENT_ID}-{flags}");
+                let request = traced_request("/spawn-in-debug-span", &[("traceparent", &parent)]);
+
+                send(router_with_test_routes(), request).await;
+
+                let spans = spans.take();
+                let exported: Vec<_> = spans.iter().map(|span| &*span.name).collect();
+                assert_eq!(exported, names, "{level} {flags}");
+                if let [task, server] = &spans[..] {
+                    assert_eq!(
+                        task.parent_span_id,
+                        server.span_context.span_id(),
+                        "{level}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_line_of_a_traced_request_has_the_ids_of_its_span() {
+        let _reporting = PanicReporting::start();
+        for level in [Level::ERROR, Level::TRACE] {
+            let (logs, spans) = Logs::capture_with_spans(level);
+
+            // Lines from a span inside the request, from a task, and from a panic.
+            for path in ["/spans/42", "/spawn-in-span", "/panic"] {
+                send(router_with_test_routes(), request("GET", path)).await;
+
+                let server = spans.take().pop().unwrap().span_context;
+                let text = String::from_utf8(logs.buffer.0.lock().unwrap().clone()).unwrap();
+                let lines = logs.take();
+                assert!(!lines.is_empty(), "{path}");
+                for line in &lines {
+                    assert_eq!(line["trace_id"], server.trace_id().to_string(), "{line}");
+                    assert_eq!(line["span_id"], server.span_id().to_string(), "{line}");
+                }
+                // Parsing hides a key that is there twice.
+                for line in text.lines() {
+                    for name in ["\"trace_id\":", "\"span_id\":"] {
+                        assert_eq!(line.matches(name).count(), 1, "{line}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lines_have_no_trace_ids_without_telemetry_or_for_health_checks_or_outside_requests() {
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+        let without_ids = |lines: Vec<Value>| {
+            assert!(!lines.is_empty());
+            for line in lines {
+                assert!(line.get("trace_id").is_none(), "{line}");
+                assert!(line.get("span_id").is_none(), "{line}");
+            }
+        };
+
+        let logs = Logs::capture(Level::TRACE);
+        send(router(), traced_request("/", &[("traceparent", &parent)])).await;
+        without_ids(logs.take());
+        drop(logs);
+
+        let (logs, spans) = Logs::capture_with_spans(Level::TRACE);
+        for path in ["/livez", "/readyz"] {
+            send(router(), traced_request(path, &[("traceparent", &parent)])).await;
+        }
+        tracing::info!("outside");
+        without_ids(logs.take());
+        assert!(spans.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracing_does_not_change_an_error_response() {
+        let (_logs, _spans) = Logs::capture_with_spans(Level::INFO);
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+
+        let request = traced_request("/unknown", &[("traceparent", &parent)]);
+        let response = send(router(), request).await;
+
+        let mut names: Vec<_> = response
+            .headers()
+            .keys()
+            .map(|name| name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "content-length",
+                "content-type",
+                "x-correlation-id",
+                "x-request-id"
+            ]
+        );
+        let body = error_body(response, 404, "Not Found").await;
+        assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+    }
+
+    #[tokio::test]
+    async fn tracestate_is_one_list_and_is_dropped_if_too_long() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+        let members: Vec<_> = (0..200).map(|number| format!("v{number}=a")).collect();
+        let long = members.join(",");
+
+        for (states, expected) in [
+            (vec!["a=1", "b=2"], "a=1,b=2"),
+            // The library rejects a system ID of 14 characters, although W3C allows it, and an
+            // entry without a value. Neither takes the others with it.
+            (vec!["a=1,t@abcdefghijklm=2"], "a=1,t@abcdefghijklm=2"),
+            (vec!["a=1, t@abcdefghijklmn=2 , c=3"], "a=1,c=3"),
+            (vec!["broken,b=2"], "b=2"),
+            (vec![long.as_str()], ""),
+        ] {
+            let mut headers = vec![("traceparent", parent.as_str())];
+            headers.extend(states.iter().map(|&state| ("tracestate", state)));
+
+            send(router(), traced_request("/", &headers)).await;
+
+            let span = spans.take_one();
+            assert_eq!(span.span_context.trace_id().to_string(), TRACE_ID);
+            assert_eq!(span.span_context.trace_state().header(), expected);
+        }
     }
 
     #[tokio::test]
