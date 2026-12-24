@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. Later milestones are listed in the [roadmap](#roadmap).
+The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. The ninth is in progress: there is an [HTTP client](#http-client) for calling other services, without retries yet. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -299,7 +299,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - The level is `ERROR` for a 5xx status, except the 503 from `/readyz` during a [shutdown](#graceful-shutdown), which is expected and logged at `INFO` with no `error`. It is `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
-- `error` is present only when a handler returned an unexpected error, panicked or timed out. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
+- `error` is present only when a handler returned an unexpected error, panicked or timed out, or when [a call to an upstream](#when-a-call-fails) failed. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
 - `path` leaves out the query string. The query string, headers and bodies are not in the line, because they [may hold secrets](#secrets-in-logs).
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
@@ -522,6 +522,8 @@ To fail a request, return `Error` from the handler:
 | `Error::BodyTooLarge` | 413 | The service returns it when a request passes the [body limit](#request-body-limit) |
 | `Error::Timeout` | 503 | The service returns it when the [request timeout](#request-timeout) expires |
 | `Error::ShuttingDown` | 503 | Only `/readyz` returns it, during a [shutdown](#graceful-shutdown). Has a `detail`. |
+| `Error::UpstreamFailed` | 502 | [A call to an upstream failed](#when-a-call-fails). `?` on the call returns it. |
+| `Error::UpstreamTimeout` | 504 | [An upstream was too slow](#when-a-call-fails). `?` on the call returns it. |
 | `Error::Internal` | 500 | Any unexpected error. `?` converts to it. |
 
 ```rust
@@ -540,13 +542,109 @@ These error responses are sent unchanged:
 - A status without a standard phrase, such as 499, because it has no `title`.
 - The bare 4xx for a [malformed HTTP request](#request-lines), which never reaches the service.
 
+## HTTP client
+
+A handler calls an [upstream](GLOSSARY.md) through the client in `src/http_client.rs`, over `http://` or `https://`. The shipped service calls nothing, so it has no upstream and no setting for one.
+
+```rust
+async fn stock(client: &Client, base_url: &str) -> Result<Bytes, Error> {
+    let response = client.get(&format!("{base_url}/stock/42")).send().await?;
+    if response.status == StatusCode::NOT_FOUND {
+        return Err(Error::NotFound { detail: None });
+    }
+    Ok(response.require_success()?.body)
+}
+```
+
+- `send` returns every HTTP status as a normal response, with its `status`, `headers` and whole `body`. `require_success` turns any status but a 2xx into an error.
+- `request` takes any method, and `header` and `body` add to a request.
+- Each call makes one [attempt](GLOSSARY.md): nothing is retried yet. The only exception is a reused connection that turns out to be closed before any of the request was sent. The library then opens a new one, which cannot be turned off.
+- Redirects are returned, not followed, so that credentials do not reach an unexpected host.
+- Proxy variables such as `HTTP_PROXY` have no effect.
+- Certificates are always verified, against those that the system trusts. The client has no way to turn this off.
+- **`https://` has no automated tests yet.** Nothing proves that a trusted certificate works, or that an untrusted one is rejected. Add these tests before a service relies on it.
+
+### Limits of a call
+
+These always apply. Each upstream's client can have others, set in code:
+
+| Field of `Limits` | Covers | Default |
+|---|---|---|
+| `connection_timeout` | Opening a connection, including the TLS handshake. Part of the attempt. | 1 second |
+| `attempt_timeout` | One [attempt](GLOSSARY.md), including reading the whole body | 2 seconds |
+| `call_timeout` | The whole call | 7 seconds |
+| `response_body` | The size of the response body, in bytes | 1048576 (1 MiB) |
+
+```rust
+let client = Client::new(Limits { attempt_timeout: Duration::from_secs(5), ..Limits::default() });
+```
+
+**Keep `call_timeout` below [`HTTP_REQUEST_TIMEOUT_MS`](#request-timeout)**, 10 seconds by default. Otherwise that timeout expires first, and the caller gets a 503 without the cause in the logs. Nothing checks this. If a handler makes several calls one after another, their call timeouts add up.
+
+### When a call fails
+
+`?` in a handler turns a failed call into an [error response](#error-responses):
+
+| Failure | Status |
+|---|---|
+| The connection, attempt or call timeout expired | 504 |
+| Any other, such as a refused connection, a body over the limit or a status that `require_success` rejects | 502 |
+
+The cause is only in `error` of the [request line](#request-lines), never in the response:
+
+```text
+call to 127.0.0.1:9000 failed: the attempt timed out
+```
+
+It names the upstream's host and port. It never has the path, query string or credentials of the URL, a header or a body.
+
+To handle a failure yourself, match on `CallError`. To add context to one, change its text: wrapped in another error, it becomes a 500.
+
+### Add an upstream
+
+1. Add its base URL to `src/config.rs` as a [setting](#configuration). Name it after the capability, such as `INVENTORY_URL`, as [ADR 0001](docs/adr/0001-environment-variable-names.md) requires. Validate it at startup, and reject credentials, because they belong in a setting of their own:
+
+   ```rust
+   fn parse_upstream_url(value: &str) -> Option<String> {
+       // `Url` drops surrounding spaces and changes other characters without an error.
+       if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+           return None;
+       }
+       let url = reqwest::Url::parse(value).ok()?;
+       let valid = matches!(url.scheme(), "http" | "https")
+           && url.username().is_empty()
+           && url.password().is_none()
+           && url.query().is_none()
+           && url.fragment().is_none();
+       // Without the last `/`, because the paths added to it start with one.
+       valid.then(|| value.trim_end_matches('/').to_owned())
+   }
+   ```
+
+2. Add the variable to the table in [configuration](#configuration), `.env.example` and `compose.yaml`. See [local values](#local-values).
+3. Create one `Client` for the upstream at startup, in `src/main.rs`, and give it to the handlers that need it. Clones share their connections. `Client::new` panics if the system has no trusted certificates.
+4. Remove the lint exception on `mod http_client` if the compiler says that it is unfulfilled. It is there because the shipped service does not use the client.
+
+An upstream that fails does not change [`/readyz`](#health-checks): taking every instance out of service would turn a partial failure into a full outage.
+
+### Not included in the HTTP client
+
+| Not included | Why |
+|---|---|
+| Retries, trace headers, the correlation ID, spans and metrics for calls | They are [planned](#roadmap) for this milestone |
+| Streamed request or response bodies | The attempt timeout and the body limit cover the whole body |
+| HTTP/2 | HTTP/1.1 is enough for a few calls at a time |
+| Private certificate authorities and client certificates | They depend on the service and where it runs |
+
+[ADR 0005](docs/adr/0005-tls-for-outgoing-calls.md) explains why the client supports TLS although [telemetry](#telemetry) does not.
+
 ## Security baseline
 
 The service has [timeouts](#timeouts), a [request body limit](#request-body-limit) and a rule that [keeps secrets out of logs](#secrets-in-logs). These are not included:
 
 | Not included | Why |
 |---|---|
-| TLS | A reverse proxy usually handles it, along with the certificates |
+| TLS for incoming requests | A reverse proxy usually handles it, along with the certificates |
 | Rate limiting | A reverse proxy usually handles it, and sees the traffic to every instance |
 | Connection limits | The right number depends on the service and its resources |
 | CORS | The allowed origins depend on the service, and only browser clients need it |
@@ -590,7 +688,7 @@ make docker-build PLATFORM=linux/arm64
 - `PLATFORM` is `linux/amd64` or `linux/arm64`. Any other value fails.
 - The image gets the architecture as its tag, such as `rmt:arm64`, so it does not replace the image for your own machine. `make test-integration` without `PLATFORM` always tests the latter.
 - The program is cross-compiled, so building needs no emulation. Running the image on a machine of another architecture does.
-- No crate compiles C code today, so the build installs only a cross-linker and the target's C library. A crate that does compile C code may need more, such as the target's version of a system library.
+- The TLS library of the [HTTP client](#http-client) compiles C code. The cross-compiler and the target's C library, which the build installs, are enough for it. Another crate may need more, such as the target's version of a system library.
 - Continuous integration builds the `arm64` image but never runs it. Run `make test-integration` on an `arm64` machine to test it.
 
 ### Docker Compose
@@ -728,7 +826,7 @@ Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible
 ### Prerequisites
 
 - [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml` on first use.
-- A C linker and GNU Make.
+- A C compiler, which also links the program, and GNU Make.
 - Docker with the Compose plugin, only for the [container image](#container-image), its tests and the [local collector](#local-collector).
 - [cargo-deny](https://embarkstudios.github.io/cargo-deny/), for `make check`:
 

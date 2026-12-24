@@ -3,6 +3,13 @@ mod config;
 mod error;
 mod headers;
 mod health;
+// The shipped service calls no upstream, so outside tests nothing uses the client. The test build
+// has no exception, so Clippy still finds code that not even a test uses.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the shipped service calls no upstream")
+)]
+mod http_client;
 mod logging;
 mod request_log;
 mod server;
@@ -242,8 +249,8 @@ mod tests {
         Extension, Router,
         body::{Body, Bytes, HttpBody, to_bytes},
         extract::{Path, rejection::StringRejection},
-        http::{HeaderValue, Request, Response, StatusCode, header},
-        routing::{get, head, post},
+        http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, header},
+        routing::{MethodRouter, get, head, post},
     };
     use futures_util::{StreamExt, stream};
     use hyper::body::{Frame, SizeHint};
@@ -268,10 +275,12 @@ mod tests {
     use tower::ServiceExt;
     use tracing::{Instrument, Level, Subscriber, subscriber::DefaultGuard};
     use uuid::{Uuid, Variant, Version};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
         body_limit::EXTRACTOR_REJECTION,
         error::Error,
+        http_client::{Client, Limits},
         log_lines::log_lines,
         logging::{self, BackgroundWriter},
         request_log::Quiet,
@@ -2817,6 +2826,384 @@ mod tests {
 
         let response = send(router, request("GET", "/")).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// `/call` behind the real middleware.
+    fn router_with(call: MethodRouter) -> Router {
+        let routes = Router::new().route("/call", call);
+        with_middleware(LONG, LARGE, Stopping::default(), None, routes)
+    }
+
+    /// Routes that call an upstream with GET, behind the real middleware. `/any` returns its
+    /// response whatever the status, and `/success` only if the status is a success.
+    fn router_calling(client: Client, url: &str) -> Router {
+        let url = url.to_owned();
+        let call = async move |any: bool| {
+            let response = client.get(&url).send().await?;
+            let response = if any {
+                response
+            } else {
+                response.require_success()?
+            };
+            Ok::<_, Error>((response.status, response.headers, response.body))
+        };
+        let any = call.clone();
+        with_middleware(
+            LONG,
+            LARGE,
+            Stopping::default(),
+            None,
+            Router::new()
+                .route("/any", get(async move || any(true).await))
+                .route("/success", get(async move || call(false).await)),
+        )
+    }
+
+    /// An upstream that answers every request with `response`.
+    async fn upstream(response: ResponseTemplate) -> MockServer {
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(response)
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    #[tokio::test]
+    async fn a_handler_gets_the_response_of_an_upstream_whatever_its_status() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for status in [200, 302, 404, 500, 503] {
+            let response = ResponseTemplate::new(status)
+                .insert_header("x-stock", "7")
+                .insert_header("location", "/elsewhere")
+                .set_body_string("in stock");
+            let upstream = upstream(response).await;
+            let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+
+            let response = send(router, request("GET", "/any")).await;
+
+            assert_eq!(response.status(), status);
+            assert_eq!(header(&response, "x-stock"), "7");
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, "in stock");
+            // One attempt, and no redirect was followed.
+            let received = upstream.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1, "{status}");
+        }
+    }
+
+    /// What an upstream does with its connection after it has sent its answer.
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Stall,
+        Close,
+        Reset,
+    }
+
+    /// An upstream that reads the start of each request, sends `answer` as it is, and then does
+    /// what `then` says. Returns its address.
+    async fn raw_upstream(answer: impl Into<String>, then: Then) -> SocketAddr {
+        let answer = answer.into();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut stalled = Vec::new();
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let _ = connection.read(&mut [0; 4096]).await.unwrap();
+                connection.write_all(answer.as_bytes()).await.unwrap();
+                match then {
+                    Then::Stall => stalled.push(connection),
+                    Then::Close => {}
+                    Then::Reset => connection.set_zero_linger().unwrap(),
+                }
+            }
+        });
+        address
+    }
+
+    /// An address that refuses connections.
+    async fn refusing_address() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// Limits that no test reaches.
+    const NO_LIMITS: Limits = Limits {
+        connection_timeout: LONG,
+        attempt_timeout: LONG,
+        call_timeout: LONG,
+        response_body: LARGE,
+    };
+
+    /// Calls `url` from a handler, and checks that the client gets only the standard error, and
+    /// that the request line has `cause`. No line of any level may have what the tests call
+    /// secret.
+    async fn assert_call_fails(
+        limits: Limits,
+        path: &str,
+        url: &str,
+        status: u16,
+        title: &str,
+        cause: &str,
+    ) {
+        let logs = Logs::capture(Level::TRACE);
+        let sending = send(
+            router_calling(Client::new(limits), url),
+            request("GET", path),
+        );
+        // Fails instead of hanging if a limit does not work.
+        let response = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .expect("the call should end");
+
+        let lines = logs.take();
+        let line = lines
+            .iter()
+            .find(|line| line["message"] == "request")
+            .unwrap();
+        let error = line["error"].as_str().unwrap_or_default();
+        assert_eq!(line["status"], status, "{line}");
+        assert_eq!(line["level"], "ERROR", "{line}");
+        assert!(error.contains(cause), "{cause:?} is not in {line}");
+        for line in &lines {
+            assert!(!line.to_string().contains("secret"), "{line}");
+        }
+        let body = error_body(response, status, title).await;
+        assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+    }
+
+    async fn assert_times_out(limits: Limits, url: &str, cause: &str) {
+        assert_call_fails(limits, "/any", url, 504, "Gateway Timeout", cause).await;
+    }
+
+    async fn assert_bad_gateway(limits: Limits, path: &str, url: &str, cause: &str) {
+        assert_call_fails(limits, path, url, 502, "Bad Gateway", cause).await;
+    }
+
+    #[test]
+    fn a_call_has_limits_by_default() {
+        let limits = Limits::default();
+
+        assert_eq!(limits.connection_timeout, Duration::from_secs(1));
+        assert_eq!(limits.attempt_timeout, Duration::from_secs(2));
+        assert_eq!(limits.call_timeout, Duration::from_secs(7));
+        assert_eq!(limits.response_body, 1_048_576);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_does_not_answer_in_time_is_a_504() {
+        let silent = raw_upstream("", Then::Stall).await;
+
+        let limits = Limits {
+            attempt_timeout: SHORT,
+            ..NO_LIMITS
+        };
+        let cause = format!("call to {silent} failed: the attempt timed out");
+        assert_times_out(limits, &format!("http://{silent}/"), &cause).await;
+
+        let limits = Limits {
+            call_timeout: SHORT,
+            ..NO_LIMITS
+        };
+        let cause = format!("call to {silent} failed: the call timed out");
+        assert_times_out(limits, &format!("http://{silent}/"), &cause).await;
+    }
+
+    /// The upstream accepts the connection but never answers the TLS handshake, which is part of
+    /// connecting.
+    #[tokio::test]
+    async fn a_connection_that_takes_too_long_is_a_504() {
+        let silent = raw_upstream("", Then::Stall).await;
+
+        let limits = Limits {
+            connection_timeout: SHORT,
+            ..NO_LIMITS
+        };
+        let cause = format!("call to {silent} failed: error sending request");
+        assert_times_out(limits, &format!("https://{silent}/"), &cause).await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stalls_after_its_headers_is_a_504() {
+        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nsecret";
+        let stalled = raw_upstream(answer, Then::Stall).await;
+
+        let limits = Limits {
+            attempt_timeout: SHORT,
+            ..NO_LIMITS
+        };
+        let cause = "the attempt timed out";
+        assert_times_out(limits, &format!("http://{stalled}/"), cause).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_refused_reset_or_cut_off_is_a_502() {
+        let refused = refusing_address().await;
+        let reset = raw_upstream("", Then::Reset).await;
+        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nsecret";
+        let cut_off = raw_upstream(answer, Then::Close).await;
+        let malformed = raw_upstream("secret\r\n\r\n", Then::Close).await;
+
+        for (address, cause) in [
+            (refused, "Connection refused"),
+            (reset, "error sending request"),
+            (cut_off, "error decoding response body"),
+            (malformed, "error sending request"),
+        ] {
+            // None of the parts called secret may be logged.
+            let url = format!("http://secret-user:secret-pass@{address}/secret-path?key=secret");
+            let host = format!("call to {address} failed: ");
+            assert_bad_gateway(NO_LIMITS, "/any", &url, &host).await;
+            assert_bad_gateway(NO_LIMITS, "/any", &url, cause).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_url_that_cannot_be_called_is_a_502_and_is_not_logged() {
+        for url in ["secret", "ftp://upstream/secret", "http://user:secret@/"] {
+            assert_bad_gateway(NO_LIMITS, "/any", url, "builder error").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_body_over_the_limit_is_a_502() {
+        let limits = Limits {
+            response_body: 10,
+            ..NO_LIMITS
+        };
+        let cause = "the response body is over the limit of 10 bytes";
+        // Rejected by its length alone: the body never arrives.
+        let declared = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n";
+        let declared = raw_upstream(declared, Then::Stall).await;
+        let undeclared =
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\nsecret\r\n5\r\nsecre\r\n";
+        let undeclared = raw_upstream(undeclared, Then::Stall).await;
+
+        for address in [declared, undeclared] {
+            assert_bad_gateway(limits, "/any", &format!("http://{address}/"), cause).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_body_of_exactly_the_limit_is_accepted() {
+        let _logs = Logs::capture(Level::INFO);
+        let limits = Limits {
+            response_body: 10,
+            ..NO_LIMITS
+        };
+        let upstream = upstream(ResponseTemplate::new(200).set_body_string("0123456789")).await;
+
+        let router = router_calling(Client::new(limits), &upstream.uri());
+        let response = send(router, request("GET", "/any")).await;
+
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, "0123456789");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_gets_the_method_header_and_body_of_the_handler() {
+        let _logs = Logs::capture(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(201)).await;
+        let url = format!("{}/orders/42?dry-run=1", upstream.uri());
+        let client = Client::new(NO_LIMITS);
+        let router = router_with(get(async move || {
+            let name = HeaderName::from_static("idempotency-key");
+            let response = client
+                .request(Method::PUT, &url)
+                .header(name, HeaderValue::from_static("abc"))
+                .body("two books")
+                .send()
+                .await?;
+            Ok::<_, Error>(response.status)
+        }));
+
+        let response = send(router, request("GET", "/call")).await;
+
+        assert_eq!(response.status(), 201);
+        let received = upstream.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].method, "PUT");
+        assert_eq!(received[0].url.path(), "/orders/42");
+        assert_eq!(received[0].url.query(), Some("dry-run=1"));
+        assert_eq!(received[0].headers["idempotency-key"], "abc");
+        assert_eq!(received[0].body, b"two books");
+    }
+
+    #[tokio::test]
+    async fn a_head_response_that_describes_a_large_body_is_accepted() {
+        let _logs = Logs::capture(Level::INFO);
+        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 2000000\r\n\r\n";
+        let url = format!("http://{}/", raw_upstream(answer, Then::Stall).await);
+        let client = Client::new(Limits::default());
+        let router = router_with(get(async move || {
+            let response = client.request(Method::HEAD, &url).send().await?;
+            Ok::<_, Error>(
+                response.headers[header::CONTENT_LENGTH]
+                    .clone()
+                    .as_bytes()
+                    .to_vec(),
+            )
+        }));
+
+        let response = send(router, request("GET", "/call")).await;
+
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, "2000000");
+    }
+
+    #[tokio::test]
+    async fn a_status_that_the_handler_does_not_want_is_a_502() {
+        for status in [302, 404, 503] {
+            let response = ResponseTemplate::new(status).set_body_string("secret");
+            let upstream = upstream(response).await;
+            let cause = format!(
+                "call to {} failed: the status is {status}",
+                upstream.address()
+            );
+            let url = format!("{}/secret?key=secret", upstream.uri());
+
+            assert_bad_gateway(NO_LIMITS, "/success", &url, &cause).await;
+        }
+
+        let _logs = Logs::capture(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(204)).await;
+        let router = router_calling(Client::new(NO_LIMITS), &upstream.uri());
+        let response = send(router, request("GET", "/success")).await;
+        assert_eq!(response.status(), 204);
+    }
+
+    /// Runs itself in a child process, because changing the environment affects every thread.
+    #[test]
+    fn a_call_ignores_proxy_variables() {
+        const CHILD: &str = "PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let _logs = Logs::capture(Level::INFO);
+                let upstream = upstream(ResponseTemplate::new(200)).await;
+                let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+                let response = send(router, request("GET", "/any")).await;
+                assert_eq!(response.status(), 200);
+            });
+            return;
+        }
+
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([&name, "--exact"]).env(CHILD, "1");
+        for variable in ["http_proxy", "https_proxy", "all_proxy"] {
+            // Nothing listens on port 1.
+            child.env(variable, "http://127.0.0.1:1");
+            child.env(variable.to_uppercase(), "http://127.0.0.1:1");
+        }
+        child.env_remove("no_proxy").env_remove("NO_PROXY");
+        let output = child.output().unwrap();
+
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]
