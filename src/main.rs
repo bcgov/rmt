@@ -250,7 +250,7 @@ mod tests {
         body::{Body, Bytes, HttpBody, to_bytes},
         extract::{Path, rejection::StringRejection},
         http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, header},
-        routing::{MethodRouter, get, head, post},
+        routing::{get, head, post},
     };
     use futures_util::{StreamExt, stream};
     use hyper::body::{Frame, SizeHint};
@@ -2828,9 +2828,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// `/call` behind the real middleware.
-    fn router_with(call: MethodRouter) -> Router {
-        let routes = Router::new().route("/call", call);
+    /// Only `routes`, behind the real middleware.
+    fn router_with(routes: Router) -> Router {
         with_middleware(LONG, LARGE, Stopping::default(), None, routes)
     }
 
@@ -2848,11 +2847,7 @@ mod tests {
             Ok::<_, Error>((response.status, response.headers, response.body))
         };
         let any = call.clone();
-        with_middleware(
-            LONG,
-            LARGE,
-            Stopping::default(),
-            None,
+        router_with(
             Router::new()
                 .route("/any", get(async move || any(true).await))
                 .route("/success", get(async move || call(false).await)),
@@ -2930,7 +2925,7 @@ mod tests {
     }
 
     /// Limits that no test reaches.
-    const NO_LIMITS: Limits = Limits {
+    const UNREACHED_LIMITS: Limits = Limits {
         connection_timeout: LONG,
         attempt_timeout: LONG,
         call_timeout: LONG,
@@ -2998,14 +2993,14 @@ mod tests {
 
         let limits = Limits {
             attempt_timeout: SHORT,
-            ..NO_LIMITS
+            ..UNREACHED_LIMITS
         };
         let cause = format!("call to {silent} failed: the attempt timed out");
         assert_times_out(limits, &format!("http://{silent}/"), &cause).await;
 
         let limits = Limits {
             call_timeout: SHORT,
-            ..NO_LIMITS
+            ..UNREACHED_LIMITS
         };
         let cause = format!("call to {silent} failed: the call timed out");
         assert_times_out(limits, &format!("http://{silent}/"), &cause).await;
@@ -3019,7 +3014,7 @@ mod tests {
 
         let limits = Limits {
             connection_timeout: SHORT,
-            ..NO_LIMITS
+            ..UNREACHED_LIMITS
         };
         let cause = format!("call to {silent} failed: error sending request");
         assert_times_out(limits, &format!("https://{silent}/"), &cause).await;
@@ -3032,7 +3027,7 @@ mod tests {
 
         let limits = Limits {
             attempt_timeout: SHORT,
-            ..NO_LIMITS
+            ..UNREACHED_LIMITS
         };
         let cause = "the attempt timed out";
         assert_times_out(limits, &format!("http://{stalled}/"), cause).await;
@@ -3048,22 +3043,40 @@ mod tests {
 
         for (address, cause) in [
             (refused, "Connection refused"),
-            (reset, "error sending request"),
+            (reset, "Connection reset"),
             (cut_off, "error decoding response body"),
             (malformed, "error sending request"),
         ] {
             // None of the parts called secret may be logged.
             let url = format!("http://secret-user:secret-pass@{address}/secret-path?key=secret");
             let host = format!("call to {address} failed: ");
-            assert_bad_gateway(NO_LIMITS, "/any", &url, &host).await;
-            assert_bad_gateway(NO_LIMITS, "/any", &url, cause).await;
+            assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, &host).await;
+            assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, cause).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_is_not_sent_again() {
+        let _logs = Logs::capture(Level::INFO);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = router_calling(Client::new(UNREACHED_LIMITS), &url);
+
+        let calling = tokio::spawn(send(router, request("GET", "/any")));
+        let (mut connection, _) = listener.accept().await.unwrap();
+        assert_ne!(connection.read(&mut [0; 4096]).await.unwrap(), 0);
+        connection.set_zero_linger().unwrap();
+        drop(connection);
+
+        let second = tokio::time::timeout(SHORT, listener.accept()).await;
+        assert!(second.is_err(), "the client connected again");
+        assert_eq!(calling.await.unwrap().status(), 502);
     }
 
     #[tokio::test]
     async fn a_url_that_cannot_be_called_is_a_502_and_is_not_logged() {
         for url in ["secret", "ftp://upstream/secret", "http://user:secret@/"] {
-            assert_bad_gateway(NO_LIMITS, "/any", url, "builder error").await;
+            assert_bad_gateway(UNREACHED_LIMITS, "/any", url, "builder error").await;
         }
     }
 
@@ -3071,7 +3084,7 @@ mod tests {
     async fn a_response_body_over_the_limit_is_a_502() {
         let limits = Limits {
             response_body: 10,
-            ..NO_LIMITS
+            ..UNREACHED_LIMITS
         };
         let cause = "the response body is over the limit of 10 bytes";
         // Rejected by its length alone: the body never arrives.
@@ -3091,7 +3104,7 @@ mod tests {
         let _logs = Logs::capture(Level::INFO);
         let limits = Limits {
             response_body: 10,
-            ..NO_LIMITS
+            ..UNREACHED_LIMITS
         };
         let upstream = upstream(ResponseTemplate::new(200).set_body_string("0123456789")).await;
 
@@ -3108,17 +3121,20 @@ mod tests {
         let _logs = Logs::capture(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(201)).await;
         let url = format!("{}/orders/42?dry-run=1", upstream.uri());
-        let client = Client::new(NO_LIMITS);
-        let router = router_with(get(async move || {
-            let name = HeaderName::from_static("idempotency-key");
-            let response = client
-                .request(Method::PUT, &url)
-                .header(name, HeaderValue::from_static("abc"))
-                .body("two books")
-                .send()
-                .await?;
-            Ok::<_, Error>(response.status)
-        }));
+        let client = Client::new(UNREACHED_LIMITS);
+        let router = router_with(Router::new().route(
+            "/call",
+            get(async move || {
+                let name = HeaderName::from_static("idempotency-key");
+                let response = client
+                    .request(Method::PUT, &url)
+                    .header(name, HeaderValue::from_static("abc"))
+                    .body("two books")
+                    .send()
+                    .await?;
+                Ok::<_, Error>(response.status)
+            }),
+        ));
 
         let response = send(router, request("GET", "/call")).await;
 
@@ -3138,15 +3154,18 @@ mod tests {
         let answer = "HTTP/1.1 200 OK\r\ncontent-length: 2000000\r\n\r\n";
         let url = format!("http://{}/", raw_upstream(answer, Then::Stall).await);
         let client = Client::new(Limits::default());
-        let router = router_with(get(async move || {
-            let response = client.request(Method::HEAD, &url).send().await?;
-            Ok::<_, Error>(
-                response.headers[header::CONTENT_LENGTH]
-                    .clone()
-                    .as_bytes()
-                    .to_vec(),
-            )
-        }));
+        let router = router_with(Router::new().route(
+            "/call",
+            get(async move || {
+                let response = client.request(Method::HEAD, &url).send().await?;
+                Ok::<_, Error>(
+                    response.headers[header::CONTENT_LENGTH]
+                        .clone()
+                        .as_bytes()
+                        .to_vec(),
+                )
+            }),
+        ));
 
         let response = send(router, request("GET", "/call")).await;
 
@@ -3166,12 +3185,12 @@ mod tests {
             );
             let url = format!("{}/secret?key=secret", upstream.uri());
 
-            assert_bad_gateway(NO_LIMITS, "/success", &url, &cause).await;
+            assert_bad_gateway(UNREACHED_LIMITS, "/success", &url, &cause).await;
         }
 
         let _logs = Logs::capture(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(204)).await;
-        let router = router_calling(Client::new(NO_LIMITS), &upstream.uri());
+        let router = router_calling(Client::new(UNREACHED_LIMITS), &upstream.uri());
         let response = send(router, request("GET", "/success")).await;
         assert_eq!(response.status(), 204);
     }

@@ -340,7 +340,7 @@ The service never logs a request's query string, headers or body, at any `LOG_LE
 | Place | Where it goes |
 |---|---|
 | A path | `path` is the real path, not the route's pattern, and so is `url.path` in [traces](#traces). Accept a token in a header or the body, not in a route such as `/reset/{token}`. |
-| An error or any of its causes | `error` has the text of the whole chain when a handler returns an unexpected error |
+| An error or any of its causes | `error` has the text of the whole chain when a handler returns an unexpected error, and the cause when [a call to an upstream](#when-a-call-fails) fails |
 | A panic message | `error` has it as it is. This includes the errors that `unwrap` and `expect` print. |
 | Your own log calls | Every field and message is logged as it is |
 | Your own spans | The name and every field are sent to the collector as they are, if [telemetry](#telemetry) is on |
@@ -491,7 +491,7 @@ What is lost:
 
 | Not included | Why |
 |---|---|
-| `https://`, credentials or other headers for the collector | A collector next to the service can add them. TLS normally brings in a crate that compiles C. |
+| `https://`, credentials or other headers for the collector | A collector next to the service can add them. See [ADR 0005](docs/adr/0005-tls-for-outgoing-calls.md). |
 | A `/metrics` endpoint | It would need a second port or be open to every client, and traces would still need OTLP |
 | Settings for sampling, intervals and queue sizes | Every request is recorded unless the caller says otherwise, and a collector can sample |
 | Exported logs | They are on stdout, where platforms already collect them |
@@ -532,9 +532,9 @@ async fn greeting() -> Result<String, Error> {
 }
 ```
 
-The client learns nothing about the cause of a 500, which is only in the `error` field of the [request line](#request-lines).
+The client learns nothing about the cause of a 500, 502 or 504, which is only in the `error` field of the [request line](#request-lines).
 
-A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, also gets this format, and keeps its other headers. Prefer `Error`, and add a variant when a route needs another status: it records the cause of a 500, while the request line of a bare 500 has no `error` field.
+A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, also gets this format, and keeps its other headers. Prefer `Error`, and add a variant when a route needs another status: it records the cause, while the request line of a bare 500 has no `error` field.
 
 These error responses are sent unchanged:
 
@@ -596,7 +596,7 @@ The cause is only in `error` of the [request line](#request-lines), never in the
 call to 127.0.0.1:9000 failed: the attempt timed out
 ```
 
-It names the upstream's host and port. It never has the path, query string or credentials of the URL, a header or a body.
+It names the upstream's host and port, unless the URL is invalid. It never has the path, query string or credentials of the URL, a header or a body.
 
 To handle a failure yourself, match on `CallError`. To add context to one, change its text: wrapped in another error, it becomes a 500.
 
@@ -623,7 +623,7 @@ To handle a failure yourself, match on `CallError`. To add context to one, chang
 
 2. Add the variable to the table in [configuration](#configuration), `.env.example` and `compose.yaml`. See [local values](#local-values).
 3. Create one `Client` for the upstream at startup, in `src/main.rs`, and give it to the handlers that need it. Clones share their connections. `Client::new` panics if the system has no trusted certificates.
-4. Remove the lint exception on `mod http_client` if the compiler says that it is unfulfilled. It is there because the shipped service does not use the client.
+4. Remove the lint exception on `mod http_client` in `src/main.rs`, which is there only because the shipped service does not use the client. Then delete what the compiler reports as unused.
 
 An upstream that fails does not change [`/readyz`](#health-checks): taking every instance out of service would turn a partial failure into a full outage.
 
@@ -631,7 +631,7 @@ An upstream that fails does not change [`/readyz`](#health-checks): taking every
 
 | Not included | Why |
 |---|---|
-| Retries, trace headers, the correlation ID, spans and metrics for calls | They are [planned](#roadmap) for this milestone |
+| Retries, trace headers, the correlation ID, spans and metrics for calls | They come later in this milestone |
 | Streamed request or response bodies | The attempt timeout and the body limit cover the whole body |
 | HTTP/2 | HTTP/1.1 is enough for a few calls at a time |
 | Private certificate authorities and client certificates | They depend on the service and where it runs |

@@ -159,7 +159,7 @@ async fn attempt(
 /// Names the upstream in errors, without the parts of its URL that may be secret.
 fn host_and_port(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
-    match url.port() {
+    match url.port_or_known_default() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     }
