@@ -1128,3 +1128,40 @@ fn spans_that_do_not_fit_in_the_queue_are_dropped_without_delaying_requests() {
     let spans = collector.spans().len();
     assert!((2048..=2048 + 512).contains(&spans), "{spans}");
 }
+
+#[test]
+fn a_flush_that_the_collector_rejects_is_logged() {
+    let collector = Collector::start();
+    collector.answer_partial_success(1, "too old");
+
+    let (_, lines) = serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
+
+    assert_flush_failed(&lines, "rejected 1");
+    assert_flush_failed(&lines, "too old");
+    // Once for each signal: a partial success is not retried.
+    assert_eq!(collector.exports().len(), 2);
+}
+
+/// Takes about 15 seconds, because spans are sent every 5.
+#[test]
+fn an_outage_lasts_while_the_collector_rejects_spans() {
+    let collector = Collector::start();
+    collector.answer_partial_success(1, "too old");
+    let (address, mut running) = start(&[(ENDPOINT, &collector.endpoint())]);
+
+    send(address, GET_ROOT).unwrap();
+    running.wait_for_line("request");
+    let failure = running.wait_for_line("telemetry export failed");
+    send(address, GET_ROOT).unwrap();
+    running.wait_for_line("request");
+    thread::sleep(Duration::from_secs(6));
+    // A warning, with nothing rejected, is a success.
+    collector.answer_partial_success(0, "slow down");
+    send(address, GET_ROOT).unwrap();
+    // Had the second export counted as a success, the recovery would be logged before this.
+    running.wait_for_line("request");
+    running.wait_for_line("telemetry export recovered");
+
+    let error = failure["error"].as_str().unwrap();
+    assert!(error.contains("rejected 1"), "{error}");
+}

@@ -40,42 +40,39 @@ impl ExportStatus {
         self.0.flush_failure.get().map(String::as_str)
     }
 
-    fn record(&self, result: &OTelSdkResult, cause: &Cause) {
+    fn record(&self, result: &OTelSdkResult, last: &LastFailure) {
         let State {
             failing,
             flushing,
             flush_failure,
         } = &*self.0;
-        let Err(error) = result else {
-            if failing.swap(false, Ordering::AcqRel) {
-                tracing::info!("telemetry export recovered");
+        // The library also returns `Ok` if the collector rejected some or all of what was sent.
+        let error = match (last.take(), result) {
+            (Some(failure), _) => failure,
+            (None, Err(error)) => error.to_string(),
+            (None, Ok(())) => {
+                if failing.swap(false, Ordering::AcqRel) {
+                    tracing::info!("telemetry export recovered");
+                }
+                return;
             }
-            return;
         };
-        let error = || cause.take().unwrap_or_else(|| error.to_string());
         if flushing.load(Ordering::Acquire) {
-            flush_failure.get_or_init(error);
+            flush_failure.get_or_init(|| error);
         } else if !failing.swap(true, Ordering::AcqRel) {
-            tracing::warn!(error = error(), "telemetry export failed");
+            tracing::warn!(error, "telemetry export failed");
         }
     }
 }
 
-/// Why the last request to the collector did not get a response. The library's own error only
-/// says that there was a network error.
+/// Why the last request to the collector failed, if the library's own result does not say: it
+/// got no response, or the response rejected something.
 #[derive(Clone, Debug, Default)]
-pub struct Cause(Arc<Mutex<Option<String>>>);
+pub struct LastFailure(Arc<Mutex<Option<String>>>);
 
-impl Cause {
-    pub fn set(&self, error: &(dyn std::error::Error + 'static)) {
-        let mut causes = error.to_string();
-        let mut source = error.source();
-        while let Some(cause) = source {
-            causes.push_str(": ");
-            causes.push_str(&cause.to_string());
-            source = cause.source();
-        }
-        *self.lock() = Some(causes);
+impl LastFailure {
+    pub fn set(&self, failure: String) {
+        *self.lock() = Some(failure);
     }
 
     pub fn take(&self) -> Option<String> {
@@ -94,13 +91,13 @@ pub struct Watched<E> {
     pub exporter: E,
     pub status: ExportStatus,
     /// What the client of `exporter` writes to.
-    pub cause: Cause,
+    pub last_failure: LastFailure,
 }
 
 impl<E: SpanExporter> SpanExporter for Watched<E> {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         let result = self.exporter.export(batch).await;
-        self.status.record(&result, &self.cause);
+        self.status.record(&result, &self.last_failure);
         result
     }
 
@@ -120,7 +117,7 @@ impl<E: SpanExporter> SpanExporter for Watched<E> {
 impl<E: PushMetricExporter> PushMetricExporter for Watched<E> {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
         let result = self.exporter.export(metrics).await;
-        self.status.record(&result, &self.cause);
+        self.status.record(&result, &self.last_failure);
         result
     }
 

@@ -455,7 +455,7 @@ The service starts, `/readyz` succeeds and requests are served as usual, whether
 
 However long an outage lasts, it is two lines in the [logs](#logging). A shutdown during one also logs [`telemetry flush failed`](#graceful-shutdown).
 
-1. `telemetry export failed`, at `WARN`, with the reason in `error`. It is written when an export fails after a success, or when the first one fails. An export is tried for up to 10 seconds.
+1. `telemetry export failed`, at `WARN`, with the reason in `error`. It is written when an export fails after a success, or when the first one fails. A collector that accepts an export but reports that it rejected some of it has failed it too. Each attempt can take up to 10 seconds, and retries can make one export take up to 20.
 2. `telemetry export recovered`, at `INFO`, when an export next succeeds.
 
 Nothing is logged until something is sent, so a service that has had no requests says nothing about its collector. Traces and metrics share these lines. A collector that accepts one of them and always rejects the other, such as one that takes only traces, therefore logs both lines again and again.
@@ -464,8 +464,8 @@ What is lost:
 
 | Signal | Lost |
 |---|---|
-| Traces | The spans of every failed export. Up to 2048 more wait in a queue, and further spans are dropped, without a log line. |
-| Metrics | Nothing while the process runs, because the next export has the totals since the start. If it exits before an export succeeds, what has not been sent. |
+| Traces | The spans of every failed export, or those that the collector rejects. Up to 2048 more wait in a queue, and further spans are dropped, without a log line. |
+| Metrics | Nothing for a failed export while the process runs, because the next one has the totals since the start. If it exits before an export succeeds, what has not been sent. Data points that the collector rejects are lost if it keeps rejecting them. |
 
 ### Not included in telemetry
 

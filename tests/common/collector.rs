@@ -1,4 +1,5 @@
-//! A fake OpenTelemetry collector, which accepts everything and keeps it for the test.
+//! A fake OpenTelemetry collector, which keeps what it receives for the test. It accepts
+//! everything, unless the test says otherwise.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -8,7 +9,14 @@ use std::{
 };
 
 use opentelemetry_proto::tonic::{
-    collector::{metrics::v1::ExportMetricsServiceRequest, trace::v1::ExportTraceServiceRequest},
+    collector::{
+        metrics::v1::{
+            ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+        },
+        trace::v1::{
+            ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
+        },
+    },
     common::v1::{KeyValue, any_value},
     metrics::v1::{Metric, ResourceMetrics},
     trace::v1::{ResourceSpans, Span},
@@ -19,8 +27,12 @@ pub struct Collector {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<Export>>>,
     /// Locked while no request is to be answered.
-    answering: Arc<Mutex<()>>,
+    answer: Arc<Mutex<PartialSuccess>>,
 }
+
+/// How many items each answer says were rejected, and its message. `None` accepts everything
+/// without a word.
+type PartialSuccess = Option<(i64, &'static str)>;
 
 /// One OTLP request, as it arrived.
 #[derive(Clone)]
@@ -41,25 +53,30 @@ impl Collector {
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = Arc::clone(&requests);
-        let answering = Arc::new(Mutex::new(()));
-        let gate = Arc::clone(&answering);
+        let answer = Arc::new(Mutex::new(None));
+        let shared = Arc::clone(&answer);
         thread::spawn(move || {
             for connection in listener.incoming() {
                 let received = Arc::clone(&received);
-                let gate = Arc::clone(&gate);
-                thread::spawn(move || serve(connection.unwrap(), &received, &gate));
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || serve(connection.unwrap(), &received, &shared));
             }
         });
         Self {
             address,
             requests,
-            answering,
+            answer,
         }
     }
 
     /// Answers no request until the result is dropped.
-    pub fn stall(&self) -> MutexGuard<'_, ()> {
-        self.answering.lock().unwrap()
+    pub fn stall(&self) -> MutexGuard<'_, impl Sized> {
+        self.answer.lock().unwrap()
+    }
+
+    /// From now on, answers with a partial success.
+    pub fn answer_partial_success(&self, rejected: i64, message: &'static str) {
+        *self.answer.lock().unwrap() = Some((rejected, message));
     }
 
     /// What to set `OTEL_EXPORTER_OTLP_ENDPOINT` to.
@@ -116,7 +133,7 @@ impl Collector {
 }
 
 /// Serves requests until the client closes the connection.
-fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answering: &Mutex<()>) {
+fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answer: &Mutex<PartialSuccess>) {
     let mut reader = BufReader::new(connection);
     loop {
         let mut head = String::new();
@@ -138,15 +155,44 @@ fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answering: &Mutex
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         let path = head.split(' ').nth(1).unwrap().to_owned();
+        let signal = path.clone();
         received.lock().unwrap().push(Export { path, head, body });
 
-        drop(answering.lock().unwrap());
+        let partial_success = *answer.lock().unwrap();
         // An empty body is a valid OTLP response, in which nothing was rejected.
-        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\n\
-                        Content-Length: 0\r\n\r\n";
-        if reader.get_mut().write_all(response.as_bytes()).is_err() {
+        let body = partial_success.map_or_else(Vec::new, |partial| encode(&signal, partial));
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend(body);
+        if reader.get_mut().write_all(&response).is_err() {
             return;
         }
+    }
+}
+
+/// The response of the signal at `path`, with a partial success.
+fn encode(path: &str, (rejected, message): (i64, &str)) -> Vec<u8> {
+    let error_message = message.to_owned();
+    if path.ends_with("/v1/traces") {
+        ExportTraceServiceResponse {
+            partial_success: Some(ExportTracePartialSuccess {
+                rejected_spans: rejected,
+                error_message,
+            }),
+        }
+        .encode_to_vec()
+    } else {
+        ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: rejected,
+                error_message,
+            }),
+        }
+        .encode_to_vec()
     }
 }
 

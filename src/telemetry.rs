@@ -33,6 +33,9 @@ use opentelemetry_http::{HttpClient, HttpError};
 use opentelemetry_otlp::{
     MetricExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
 };
+use opentelemetry_proto::tonic::collector::{
+    metrics::v1::ExportMetricsServiceResponse, trace::v1::ExportTraceServiceResponse,
+};
 use opentelemetry_sdk::{
     Resource,
     metrics::{PeriodicReader, SdkMeterProvider, Temporality},
@@ -42,6 +45,7 @@ use opentelemetry_sdk::{
         BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracer, SdkTracerProvider, SpanLimits,
     },
 };
+use prost::Message;
 use tokio::{
     runtime::{Builder, Runtime},
     sync::oneshot,
@@ -51,9 +55,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{Layer, filter::filter_fn, registry::LookupSpan};
 use uuid::Uuid;
 
-use export_status::{Cause, ExportStatus, Watched};
+use export_status::{ExportStatus, LastFailure, Watched};
 
 use crate::{
+    error,
     headers::single_value,
     health,
     logging::{RequestIds, TraceIds},
@@ -98,10 +103,10 @@ impl Telemetry {
     /// that it allows. [`ExportClient`] removes the headers that they add.
     pub fn start(endpoint: &str) -> Self {
         let status = ExportStatus::default();
-        let cause = Cause::default();
+        let last_failure = LastFailure::default();
         let exporter = SpanExporter::builder()
             .with_http()
-            .with_http_client(ExportClient::new(cause.clone()))
+            .with_http_client(ExportClient::new(last_failure.clone(), rejected_spans))
             .with_endpoint(traces_url(endpoint))
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(EXPORT_TIMEOUT)
@@ -111,7 +116,7 @@ impl Telemetry {
         let exporter = Watched {
             exporter,
             status: status.clone(),
-            cause,
+            last_failure,
         };
         let batches = BatchConfigBuilder::default()
             .with_max_queue_size(QUEUE_SIZE)
@@ -130,10 +135,13 @@ impl Telemetry {
             .with_resource(resource.clone())
             .build();
 
-        let cause = Cause::default();
+        let last_failure = LastFailure::default();
         let exporter = MetricExporter::builder()
             .with_http()
-            .with_http_client(ExportClient::new(cause.clone()))
+            .with_http_client(ExportClient::new(
+                last_failure.clone(),
+                rejected_data_points,
+            ))
             .with_endpoint(metrics_url(endpoint))
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(EXPORT_TIMEOUT)
@@ -144,7 +152,7 @@ impl Telemetry {
         let exporter = Watched {
             exporter,
             status: status.clone(),
-            cause,
+            last_failure,
         };
         let reader = PeriodicReader::builder(exporter)
             .with_interval(METRIC_INTERVAL)
@@ -276,12 +284,14 @@ fn service() -> Resource {
 struct ExportClient {
     runtime: Runtime,
     client: Client<HttpConnector, Full<Bytes>>,
-    /// Why the last request got no response.
-    cause: Cause,
+    /// Why the last request failed.
+    last_failure: LastFailure,
+    /// Reads what a response rejected.
+    rejection: fn(&[u8]) -> Option<String>,
 }
 
 impl ExportClient {
-    fn new(cause: Cause) -> Self {
+    fn new(last_failure: LastFailure, rejection: fn(&[u8]) -> Option<String>) -> Self {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
@@ -294,7 +304,8 @@ impl ExportClient {
         Self {
             runtime,
             client,
-            cause,
+            last_failure,
+            rejection,
         }
     }
 }
@@ -318,7 +329,7 @@ impl HttpClient for ExportClient {
             let body = Limited::new(body, RESPONSE_LIMIT).collect().await?;
             Ok(http::Response::from_parts(parts, body.to_bytes()))
         };
-        self.cause.take();
+        self.last_failure.take();
         // Without the client's log lines, which would describe every export.
         let response = tracing::subscriber::with_default(NoSubscriber::new(), || {
             self.runtime
@@ -326,11 +337,46 @@ impl HttpClient for ExportClient {
         })
         .map_err(HttpError::from)
         .and_then(|response| response);
-        if let Err(error) = &response {
-            self.cause.set(&**error);
+        let failure = match &response {
+            Ok(response) if response.status().is_success() => (self.rejection)(response.body()),
+            // The library's error has the status.
+            Ok(_) => None,
+            Err(error) => Some(error::chain(&**error)),
+        };
+        if let Some(failure) = failure {
+            self.last_failure.set(failure);
         }
         response
     }
+}
+
+/// What a response to an export of traces rejected, if anything. A response that cannot be read
+/// rejects nothing, as the library sees it.
+fn rejected_spans(body: &[u8]) -> Option<String> {
+    let partial = ExportTraceServiceResponse::decode(body)
+        .ok()?
+        .partial_success?;
+    rejection(partial.rejected_spans, "spans", &partial.error_message)
+}
+
+/// The same as [`rejected_spans`], for metrics.
+fn rejected_data_points(body: &[u8]) -> Option<String> {
+    let partial = ExportMetricsServiceResponse::decode(body)
+        .ok()?
+        .partial_success?;
+    rejection(
+        partial.rejected_data_points,
+        "data points",
+        &partial.error_message,
+    )
+}
+
+/// A response with a message but nothing rejected is only a warning.
+fn rejection(rejected: i64, items: &str, message: &str) -> Option<String> {
+    (rejected > 0).then(|| {
+        let message = cut_off(message);
+        format!("the collector rejected {rejected} {items}: {message}")
+    })
 }
 
 /// The least severe spans that are exported, whatever `LOG_LEVEL` is.

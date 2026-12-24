@@ -1032,6 +1032,18 @@ mod tests {
         assert_eq!(logs.take(), Vec::<Value>::new());
     }
 
+    #[test]
+    fn a_target_that_only_starts_like_the_opentelemetry_library_is_not_hidden() {
+        let (logs, spans) = Logs::capture_with_spans(Level::INFO);
+
+        tracing::info_span!(target: "opentelemetry_demo", "load order").in_scope(|| {
+            tracing::info!(target: "opentelemetry_demo", "loaded");
+        });
+
+        assert_eq!(logs.take_one()["message"], "loaded");
+        assert_eq!(spans.take_one().name, "load order");
+    }
+
     #[tokio::test]
     async fn query_headers_and_body_are_not_logged() {
         for level in [
