@@ -26,7 +26,8 @@ export COMPOSE_COMPATIBILITY=false
 # shellcheck disable=SC2016 # The inner shell expands it.
 replace_endpoint='
 	if [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT+set}" ]; then
-		export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
+		# The last dot keeps DNS search domains from being tried: see compose.yaml.
+		export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.invalid.:4318
 	fi
 	exec "$@"'
 

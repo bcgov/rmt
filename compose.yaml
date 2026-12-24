@@ -42,3 +42,10 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
       - "127.0.0.1:4318:4318"
+    # The name that scripts/compose.sh sends the service to. Not `collector`: while this container is
+    # absent, a DNS search domain could give that name to another host. `.invalid` is reserved, so
+    # no other host has it.
+    networks:
+      default:
+        aliases:
+          - collector.invalid

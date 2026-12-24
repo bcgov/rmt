@@ -617,7 +617,7 @@ Compose itself rejects some invalid values of `HTTP_PORT`. `make up` then prints
 - **`HTTP_HOST`** is always `0.0.0.0` in the container, whatever `.env` says.
 - **`HTTP_PORT`** is the port both in the container and on your machine. It is published only on `127.0.0.1`, so your network cannot reach it.
 - **Security**: it has a read-only filesystem, no capabilities, no privilege escalation and no bind mounts.
-- **`OTEL_EXPORTER_OTLP_ENDPOINT`**, if set, becomes `http://collector:4318` in the container, whatever its value: the [local collector](#local-collector) on a network that they share. If it is not set, the container does not get it, and telemetry is off.
+- **`OTEL_EXPORTER_OTLP_ENDPOINT`**, if set, becomes `http://collector.invalid.:4318` in the container, whatever its value: the [local collector](#local-collector) on a network that they share. No other host can have this name, also while the collector is stopped. If it is not set, the container does not get it, and telemetry is off.
 - **Stopping**: it has 30 seconds (`stop_grace_period`) before Docker kills it. Raise this if `HTTP_SHUTDOWN_DELAY_MS` plus `HTTP_SHUTDOWN_TIMEOUT_MS` comes close to it. See [choosing the shutdown timeout](#choosing-the-shutdown-timeout).
 
 Use the `make` commands rather than `docker compose` directly, which would read `.env` by its own rules.
