@@ -20,7 +20,8 @@ use http::{GET_ROOT, assert_greeting, send};
 use log_lines::log_lines;
 use uuid::Uuid;
 
-const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a container may take to log what a test waits for.
+const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn docker(arguments: &[&str]) -> Output {
     let output = Command::new("docker").args(arguments).output().unwrap();
@@ -43,14 +44,15 @@ fn unique_name() -> String {
     format!("{}-test-{}", env!("CARGO_PKG_NAME"), Uuid::now_v7()).to_lowercase()
 }
 
-fn wait_until_listening(container: &str) {
-    let deadline = Instant::now() + START_TIMEOUT;
+fn wait_for_message(container: &str, message: &str) {
+    let expected = format!(r#""message":"{message}""#);
+    let deadline = Instant::now() + LOG_TIMEOUT;
     loop {
         let logs = docker(&["logs", container]);
-        if String::from_utf8_lossy(&logs.stdout).contains(r#""message":"listening""#) {
+        if String::from_utf8_lossy(&logs.stdout).contains(&expected) {
             return;
         }
-        assert!(Instant::now() < deadline, "not listening: {logs:?}");
+        assert!(Instant::now() < deadline, "no {message:?}: {logs:?}");
         thread::sleep(Duration::from_millis(50));
     }
 }
@@ -74,7 +76,7 @@ impl Container {
         arguments.extend(options);
         arguments.push(&image);
         docker(&arguments);
-        wait_until_listening(&container.name);
+        wait_for_message(&container.name, "listening");
         container
     }
 
@@ -102,6 +104,8 @@ impl Drop for Container {
 struct Compose {
     project: String,
     env_file: PathBuf,
+    /// The ID of the service's container. Empty until it is running.
+    container: String,
 }
 
 impl Compose {
@@ -110,14 +114,32 @@ impl Compose {
         let project = unique_name();
         let env_file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{project}.env"));
         fs::write(&env_file, settings).unwrap();
-        let compose = Self { project, env_file };
-        let output = compose.run(&["up", "--detach", "--wait"]);
+        let mut compose = Self {
+            project,
+            env_file,
+            container: String::new(),
+        };
+        let output = compose.run(&["up", "--detach", "--wait", "service"]);
         assert!(output.status.success(), "{output:?}");
         // Not by name, because Compose has more than one way to build it.
         let output = compose.run(&["ps", "--quiet", "service"]);
         assert!(output.status.success(), "{output:?}");
-        wait_until_listening(String::from_utf8(output.stdout).unwrap().trim());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .clone_into(&mut compose.container);
+        wait_for_message(&compose.container, "listening");
         compose
+    }
+
+    /// The values that the service's container has for a variable.
+    fn values_of(&self, name: &str) -> Vec<String> {
+        let format = "{{range .Config.Env}}{{println .}}{{end}}";
+        docker_text(&["inspect", "--format", format, &self.container])
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Uses the script that `make up` uses.
@@ -126,7 +148,11 @@ impl Compose {
         // Settings in the developer's shell would reach the container too.
         for (name, _) in env::vars_os() {
             let name_text = name.to_string_lossy();
-            if name_text.starts_with("HTTP_") || name_text.starts_with("OTEL_") {
+            // The tests wait for a line that a higher LOG_LEVEL would hide.
+            if name_text.starts_with("HTTP_")
+                || name_text.starts_with("OTEL_")
+                || name_text == "LOG_LEVEL"
+            {
                 command.env_remove(name);
             }
         }
@@ -195,15 +221,44 @@ fn docker_stop_shuts_the_service_down_gracefully() {
     assert_eq!(container.inspect("{{.State.ExitCode}}"), "0");
 }
 
-#[test]
-#[ignore = "needs the container image: run make test-integration"]
-fn the_compose_file_publishes_the_service_even_if_the_settings_name_a_local_host() {
-    // The same port is used on the host and in the container, so Docker cannot choose it.
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+/// A network of its own, where containers find each other by name. Removed when dropped, which
+/// has to be after its containers are.
+struct Network {
+    name: String,
+}
+
+impl Network {
+    fn create() -> Self {
+        let network = Self {
+            name: unique_name(),
+        };
+        docker(&["network", "create", &network.name]);
+        network
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["network", "rm", &self.name])
+            .output();
+    }
+}
+
+/// A port that is free on the host. Compose uses the same one in the container, so Docker cannot
+/// choose it.
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
-        .port();
+        .port()
+}
+
+#[test]
+#[ignore = "needs the container image: run make test-integration"]
+fn the_compose_file_publishes_the_service_even_if_the_settings_name_a_local_host() {
+    let port = free_port();
 
     // The last two are not settings of the service, so they must not reach Docker.
     let _compose = Compose::start(&format!(
@@ -213,4 +268,70 @@ fn the_compose_file_publishes_the_service_even_if_the_settings_name_a_local_host
 
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     assert_greeting(&send(address, GET_ROOT).unwrap());
+}
+
+#[test]
+#[ignore = "needs the container image: run make test-integration"]
+fn the_compose_file_replaces_a_set_endpoint_with_the_local_collectors_address() {
+    // The collector is not running, and the service starts without it.
+    let compose = Compose::start(&format!(
+        "HTTP_PORT={}\nOTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\n",
+        free_port()
+    ));
+
+    assert_eq!(
+        compose.values_of("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        ["http://collector.invalid.:4318"]
+    );
+    // The collector has that name on the network that it shares with the service.
+    let output = compose.run(&["--profile", "infra", "config", "--format", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let aliases = &config["services"]["collector"]["networks"]["default"]["aliases"];
+    assert_eq!(*aliases, serde_json::json!(["collector.invalid"]));
+}
+
+#[test]
+#[ignore = "needs the container image: run make test-integration"]
+fn the_local_collectors_address_reaches_no_other_host_while_the_collector_is_absent() {
+    let compose = Compose::start(&format!(
+        "HTTP_PORT={}\nOTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\n",
+        free_port()
+    ));
+    let endpoint = compose.values_of("OTEL_EXPORTER_OTLP_ENDPOINT").concat();
+    // A DNS search domain in which the collector's short name belongs to another host. The image
+    // plays that host, because it logs every request that it receives.
+    let network = Network::create();
+    let other = Container::start(&[
+        "--network",
+        &network.name,
+        "--network-alias",
+        "collector.search.test",
+        "--env",
+        "HTTP_PORT=4318",
+    ]);
+    let service = Container::start(&[
+        "--network",
+        &network.name,
+        "--dns-search",
+        "search.test",
+        "--env",
+        &format!("OTEL_EXPORTER_OTLP_ENDPOINT={endpoint}"),
+    ]);
+
+    assert_greeting(&send(service.address(), GET_ROOT).unwrap());
+    // By then the service has sent the span, or found no host to send it to. Not at shutdown,
+    // whose flush can be too short for a slow DNS server to say that there is none.
+    wait_for_message(&service.name, "telemetry export failed");
+
+    let received = docker_text(&["logs", &other.name]);
+    assert!(!received.contains("/v1/"), "{received}");
+}
+
+#[test]
+#[ignore = "needs the container image: run make test-integration"]
+fn the_compose_file_passes_no_endpoint_if_none_is_set() {
+    let compose = Compose::start(&format!("HTTP_PORT={}\n", free_port()));
+
+    assert!(compose.values_of("OTEL_EXPORTER_OTLP_ENDPOINT").is_empty());
 }

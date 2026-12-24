@@ -16,7 +16,7 @@ unexport DOCKER_DEFAULT_PLATFORM
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
 IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
-.PHONY: run test lint deny check docker-build up down test-integration
+.PHONY: run test lint deny check docker-build up down infra-up infra-down test-integration
 
 # Values in .env override the shell's. Only this target and `up` read the file.
 run:
@@ -51,12 +51,22 @@ docker-build:
 
 # --wait fails if the service exits at once.
 up: docker-build
-	IMAGE="$$(cat $(IMAGE_ID_FILE))" sh scripts/compose.sh .env $(IMAGE) up --detach --wait
+	IMAGE="$$(cat $(IMAGE_ID_FILE))" sh scripts/compose.sh .env $(IMAGE) up --detach --wait service
 
-# Compose checks the whole file even here, so it needs an image and a valid port, but uses neither.
-# It does not read .env, so that an invalid line there cannot stop it.
+# For commands that do not start the service. Compose checks the whole file even then, so it needs
+# an image and a valid port, but uses neither. It does not read .env, so that an invalid line there
+# cannot stop them.
+COMPOSE_WITHOUT_SETTINGS = IMAGE=unused HTTP_PORT=8080 sh scripts/compose.sh /dev/null $(IMAGE)
+
 down:
-	IMAGE=unused HTTP_PORT=8080 sh scripts/compose.sh /dev/null $(IMAGE) down
+	$(COMPOSE_WITHOUT_SETTINGS) down service
+
+# The first start downloads the image. --wait waits until it is healthy.
+infra-up:
+	$(COMPOSE_WITHOUT_SETTINGS) up --detach --wait collector
+
+infra-down:
+	$(COMPOSE_WITHOUT_SETTINGS) down collector
 
 # Uses the ID, because another build on the same Docker could move the tag.
 test-integration: docker-build
