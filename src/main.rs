@@ -3097,12 +3097,18 @@ mod tests {
         assert_bad_gateway(UNREACHED_LIMITS, "/connect", &url, &cause).await;
     }
 
-    /// The library would leave such credentials in the URL, which it logs, and not send them.
+    /// The library would send only a part of such credentials, or leave them in the URL, which it
+    /// logs.
     #[tokio::test]
     async fn credentials_that_are_not_utf_8_are_a_502_and_are_not_logged() {
         let address = raw_upstream("", Then::Close).await;
 
-        for credentials in ["secret%FF", "secret%FF:secret", ":secret%FF"] {
+        for credentials in [
+            "secret%FF",
+            "secret%FF:secret",
+            ":secret%FF",
+            "user:secret%FF",
+        ] {
             let url = format!("http://{credentials}@{address}/");
             let cause = "the credentials in the URL are not valid UTF-8";
             assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, cause).await;
@@ -3114,6 +3120,24 @@ mod tests {
         for url in ["secret", "ftp://upstream/secret", "http://user:secret@/"] {
             assert_bad_gateway(UNREACHED_LIMITS, "/any", url, "builder error").await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_gets_the_decoded_credentials_of_the_url() {
+        let _logs = Logs::capture(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let url = format!("http://us%C3%A9r:p%40ss@{}/", upstream.address());
+
+        let router = router_calling(Client::new(UNREACHED_LIMITS), &url);
+        let response = send(router, request("GET", "/any")).await;
+
+        assert_eq!(response.status(), 200);
+        let received = upstream.received_requests().await.unwrap();
+        // `usér:p@ss` in Base64.
+        assert_eq!(
+            received[0].headers["authorization"],
+            "Basic dXPDqXI6cEBzcw=="
+        );
     }
 
     #[tokio::test]
