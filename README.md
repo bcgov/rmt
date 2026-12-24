@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first seven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The eighth, observability, is in progress: the service can already export [traces](#traces) and [a metric](#metrics) of request durations. Later milestones are listed in the [roadmap](#roadmap).
+The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally, and [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -131,7 +131,7 @@ cp .env.example .env
 
 `make run` and [`make up`](#docker-compose) load `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
 
-Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops the command with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. With `make up`, Compose [checks `HTTP_PORT` first](#docker-compose).
+Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops the command with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. With `make up`, Compose [checks `HTTP_PORT` first](#docker-compose), and a set `OTEL_EXPORTER_OTLP_ENDPOINT` is [replaced](#local-collector).
 
 Add each new setting to `.env.example` with a value that is safe to publish, commented out if it has no default, and to `environment` in `compose.yaml`. Otherwise it never reaches the container that `make up` starts.
 
@@ -376,6 +376,8 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make run
 - Exports ignore proxy variables such as `HTTP_PROXY`.
 - Other `OTEL_*` variables are unsupported and do not change what is exported.
 
+To look at what is sent, start the [local collector](#local-collector).
+
 Every export names the service that sent it:
 
 | Attribute | Value |
@@ -448,6 +450,24 @@ There is one metric, OpenTelemetry's standard histogram `http.server.request.dur
 - Every request is measured, except [health checks](#health-checks), also if it is not sampled.
 - A duration ends when the response is ready to send, like `duration_ms` in the [request line](#request-lines).
 - There are no other labels. The real path, the IDs and anything else that differs between requests would add a time series for each value.
+
+### Local collector
+
+`make infra-up` starts a collector with a user interface on your machine, and returns when it is healthy, which takes about half a minute. It is [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm) 0.44.0: an OpenTelemetry collector, Grafana and the stores for traces and metrics. The first start downloads 900 to 970 MB, which unpacks to several GB.
+
+```sh
+make infra-up
+cp .env.example .env   # If you have none. Then uncomment OTEL_EXPORTER_OTLP_ENDPOINT.
+make run               # Or make up.
+curl http://127.0.0.1:8080/
+```
+
+Open <http://127.0.0.1:3000> and choose **Explore**. Traces are in the **Tempo** data source, where they appear a few seconds after their request. The metric is in **Prometheus** as `http_server_request_duration_seconds`, after up to 60 seconds or when the service stops. `make infra-down` stops and removes the collector.
+
+- The same `.env` works for `make run` and `make up`. With `make up`, a set `OTEL_EXPORTER_OTLP_ENDPOINT` is replaced by the local collector's address, so **it can send only to this collector**. To send the container's telemetry elsewhere, run the image yourself.
+- Grafana (port 3000) and OTLP over HTTP (port 4318) are published only on `127.0.0.1`, so your network cannot reach them. Both ports must be free.
+- Its data is not kept: `make infra-down` deletes it.
+- `make up` and `make down` leave the collector alone, and `make infra-up` and `make infra-down` leave the service alone. The service starts [without the collector](#when-the-collector-is-unavailable).
 
 ### When the collector is unavailable
 
@@ -575,7 +595,7 @@ make docker-build PLATFORM=linux/arm64
 
 ### Docker Compose
 
-`make up` builds the image and starts it in the background, with the same settings as `make run`. `make down` stops and removes it. Both work without a `.env`.
+`make up` builds the image and starts it in the background, with the same settings as `make run`, except for the two below that the container needs to be different. `make down` stops and removes it. Both work without a `.env`.
 
 ```sh
 make up
@@ -591,13 +611,13 @@ docker logs rmt-service-1
 
 Compose itself rejects some invalid values of `HTTP_PORT`. `make up` then prints the reason, and does not start or change a container.
 
-`compose.yaml` defines the container:
+`compose.yaml` defines the service's container, and the [local collector](#local-collector):
 
 - **Settings** come from the shell and [`.env`](#local-values), by the same rules as for `make run`. Each one is passed on only if it is set, so [add every new setting](#local-values) to the file. Anything else in `.env`, such as `DOCKER_HOST`, is checked but ignored.
 - **`HTTP_HOST`** is always `0.0.0.0` in the container, whatever `.env` says.
 - **`HTTP_PORT`** is the port both in the container and on your machine. It is published only on `127.0.0.1`, so your network cannot reach it.
 - **Security**: it has a read-only filesystem, no capabilities, no privilege escalation and no bind mounts.
-- **`OTEL_EXPORTER_OTLP_ENDPOINT`** must be an address that the container can reach. There, `127.0.0.1` is the container itself.
+- **`OTEL_EXPORTER_OTLP_ENDPOINT`**, if set, becomes `http://collector:4318` in the container, whatever its value: the [local collector](#local-collector) on a network that they share. If it is not set, the container does not get it, and telemetry is off.
 - **Stopping**: it has 30 seconds (`stop_grace_period`) before Docker kills it. Raise this if `HTTP_SHUTDOWN_DELAY_MS` plus `HTTP_SHUTDOWN_TIMEOUT_MS` comes close to it. See [choosing the shutdown timeout](#choosing-the-shutdown-timeout).
 
 Use the `make` commands rather than `docker compose` directly, which would read `.env` by its own rules.
@@ -655,7 +675,7 @@ Implement each milestone independently while preserving existing functionality.
   - Docker Compose file to run the service locally
   - Integration tests
 
-- [ ] **Observability**
+- [x] **Observability**
   - OpenTelemetry integration
   - Distributed tracing
   - Request latency and error metrics
@@ -735,7 +755,7 @@ To keep behaviour the same on every platform:
 
 ### Commands
 
-The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent. The `infra` commands are planned; the others are available now.
+The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent.
 
 | Command | Purpose | Milestone |
 |---|---|---|
@@ -747,7 +767,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make docker-build` | Build the [container image](#container-image) for this machine, or for [another architecture](#architectures) with `PLATFORM=linux/arm64` | Deployment |
 | `make up` / `make down` | Start or stop the containerized service with [Docker Compose](#docker-compose) | Deployment |
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
-| `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
+| `make infra-up` / `make infra-down` | Start or stop local dependencies only: the [local collector](#local-collector) | Observability |
 
 Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration`, and builds the `arm64` image, on every pull request to `main`, and again on `main` after each merge.
 

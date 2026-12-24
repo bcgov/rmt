@@ -1,5 +1,8 @@
-# Runs the container locally. Start it with `make up`, which sets IMAGE and loads .env: Compose
-# must not read that file itself, because it interprets quotes, $ and other characters.
+# Runs the service's container locally, and a collector for its telemetry. Use the `make` commands,
+# which set IMAGE and load .env: Compose must not read that file itself, because it interprets
+# quotes, $ and other characters.
+#
+# Each `make` command names the services that it manages, so that it leaves the others alone.
 services:
   service:
     image: ${IMAGE:?run make up}
@@ -15,6 +18,7 @@ services:
       - HTTP_SHUTDOWN_DELAY_MS
       - HTTP_SHUTDOWN_TIMEOUT_MS
       - LOG_LEVEL
+      # If set, scripts/compose.sh replaces it with the collector's address below.
       - OTEL_EXPORTER_OTLP_ENDPOINT
     # Only on this machine. Keep the default in step with src/config.rs.
     ports:
@@ -26,3 +30,15 @@ services:
       - no-new-privileges:true
     # Longer than the shutdown delay plus the shutdown timeout.
     stop_grace_period: 30s
+
+  # Receives telemetry and shows it in Grafana. Start it with `make infra-up`, which waits for the
+  # image's own health check. Its data is not kept.
+  collector:
+    image: grafana/otel-lgtm:0.44.0
+    # So that a command that names no service does not download and start it.
+    profiles:
+      - infra
+    # Only on this machine: Grafana, and OTLP over HTTP.
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:4318:4318"
