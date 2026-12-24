@@ -533,7 +533,7 @@ async fn greeting() -> Result<String, Error> {
 }
 ```
 
-The client learns nothing about the cause of a 500, 502 or 504, which is only in the `error` field of the [request line](#request-lines).
+The client learns nothing about the cause of a 500, 502 or 504, which is in the `error` field of the [request line](#request-lines). For a call to an upstream that was retried, it is also in the [warning](#retries).
 
 A handler that returns a bare `StatusCode`, such as `StatusCode::NOT_FOUND`, also gets this format, and keeps its other headers. Prefer `Error`, and add a variant when a route needs another status: it records the cause, while the request line of a bare 500 has no `error` field.
 
@@ -614,7 +614,7 @@ let response = client
 The waits between attempts are random, so that the clients of a struggling upstream do not all return at once:
 
 - Before the first retry, the wait is from 0 up to 100 ms. The upper end doubles for each later retry, and never exceeds 1 second.
-- If a response that is retried has a valid `Retry-After`, in seconds or as a date, the wait is at least that long, also beyond 1 second and also if the body that follows is lost. An invalid one is ignored.
+- If a response that is retried has a valid `Retry-After`, in seconds or as a date, the wait is at least that long, also beyond 1 second and also if the body that follows is lost. An invalid one is ignored, and so is one that is sent twice.
 
 The [call timeout](GLOSSARY.md) limits all of it:
 

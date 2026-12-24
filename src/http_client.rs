@@ -131,8 +131,7 @@ impl Request {
             safe_to_repeat,
         } = self;
         let (client, request) = http.build_split();
-        let request = request
-            .map_err(|error| CallError::from_library("a call failed", error.without_url()))?;
+        let request = request.map_err(|error| CallError::from_library("a call failed", error))?;
         let upstream = host_and_port(request.url());
         let failed = format!("call to {upstream} failed");
         if request.method() == Method::CONNECT {
@@ -153,9 +152,11 @@ impl Request {
             attempts: 1,
             outcome: None,
         };
+        let started = Instant::now();
         let calling = attempts(
             &client,
             &request,
+            started,
             limits,
             repeatable,
             &failed,
@@ -199,17 +200,39 @@ fn random_wait(retry: u32) -> Duration {
     rand::random_range(Duration::ZERO..=wait_cap(retry))
 }
 
-/// How long the upstream asks to be left alone, as a number of seconds or until a date. Nothing if
-/// it does not ask, or not in a valid way.
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?;
-    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        // Only a number that is too large fails to parse.
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+/// How long an upstream asks to be left alone.
+#[derive(Clone, Copy)]
+enum RetryAfter {
+    Delay(Duration),
+    /// Kept as it is until the wait starts, because the body can take a while to arrive.
+    Date(SystemTime),
+}
+
+impl RetryAfter {
+    /// Nothing if the upstream does not ask, or not in a valid way. Two values are not valid,
+    /// because nothing says which of them it means.
+    fn of(headers: &HeaderMap) -> Option<Self> {
+        let mut values = headers.get_all(header::RETRY_AFTER).iter();
+        let value = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            // Only a number that is too large fails to parse.
+            let seconds = value.parse().unwrap_or(u64::MAX);
+            return Some(Self::Delay(Duration::from_secs(seconds)));
+        }
+        httpdate::parse_http_date(value).ok().map(Self::Date)
     }
-    let date = httpdate::parse_http_date(value).ok()?;
-    // Zero for a date in the past.
-    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+
+    /// How long to wait from now.
+    fn wait(self) -> Duration {
+        match self {
+            Self::Delay(delay) => delay,
+            // Zero for a date in the past.
+            Self::Date(date) => date.duration_since(SystemTime::now()).unwrap_or_default(),
+        }
+    }
 }
 
 /// Why an attempt or a call got no response.
@@ -308,18 +331,18 @@ fn is_transient_status(status: StatusCode) -> bool {
 async fn attempts(
     client: &reqwest::Client,
     request: &reqwest::Request,
+    started: Instant,
     limits: Limits,
     repeatable: bool,
     failed: &str,
     made: &mut u32,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
-    let started = Instant::now();
     loop {
         let request = request
             .try_clone()
             .expect("a body of bytes can be sent again");
         // Kept apart from the result, because the body that follows the header can be lost.
-        let mut asked_for = None;
+        let mut asked_for: Option<RetryAfter> = None;
         let attempt = attempt(
             client,
             request,
@@ -337,12 +360,17 @@ async fn attempts(
         if !transient || !repeatable || *made >= limits.attempts {
             return result;
         }
-        let wait = random_wait(*made).max(asked_for.unwrap_or_default());
+        let asked_for = asked_for.map_or(Duration::ZERO, RetryAfter::wait);
+        let wait = random_wait(*made).max(asked_for);
         // An attempt that the wait leaves no time for would only replace this result.
         if wait >= limits.call_timeout.saturating_sub(started.elapsed()) {
             return result;
         }
         sleep(wait).await;
+        // A busy service can wake up long after the wait should have ended.
+        if started.elapsed() >= limits.call_timeout {
+            return result;
+        }
         *made += 1;
     }
 }
@@ -381,15 +409,11 @@ async fn attempt(
     request: reqwest::Request,
     body_limit: usize,
     failed: &str,
-    asked_for: &mut Option<Duration>,
+    asked_for: &mut Option<RetryAfter>,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
-    let library_error = |error: reqwest::Error| {
-        // The URL can have a secret in its path or query string.
-        let error = error.without_url();
-        Failure {
-            transient: is_transient_error(&error),
-            error: CallError::from_library(failed, error),
-        }
+    let library_error = |error: reqwest::Error| Failure {
+        transient: is_transient_error(&error),
+        error: CallError::from_library(failed, error),
     };
     let too_large = || Failure {
         error: CallError::Failed(format!(
@@ -399,7 +423,7 @@ async fn attempt(
     };
 
     let mut response = client.execute(request).await.map_err(library_error)?;
-    *asked_for = retry_after(response.headers());
+    *asked_for = RetryAfter::of(response.headers());
     // The length of the body that follows, so 0 for HEAD, whatever its header says.
     if response
         .content_length()
@@ -469,10 +493,11 @@ impl CallError {
         }
     }
 
-    /// Takes an error without its URL.
     fn from_library(failed: &str, error: reqwest::Error) -> Self {
-        let cause = format!("{failed}: {}", error::chain(&error));
-        if error.is_timeout() {
+        let is_timeout = error.is_timeout();
+        // The URL can have a secret in its path or query string.
+        let cause = format!("{failed}: {}", error::chain(&error.without_url()));
+        if is_timeout {
             Self::Timeout(cause)
         } else {
             Self::Failed(cause)

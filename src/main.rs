@@ -3086,6 +3086,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_after_date_is_not_counted_again_after_a_slow_body() {
+        let _logs = Logs::capture(Level::INFO);
+        let limits = Limits {
+            attempt_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(3),
+            ..UNREACHED_LIMITS
+        };
+        // Between 1 and 2 seconds away, so it has passed when the attempt times out, and waiting
+        // as long again would outlast the call.
+        let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(2));
+        let stalled = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nretry-after: {date}\r\ncontent-length: 20\r\n\r\n"
+        );
+        let answers = vec![(stalled, Then::Stall), (OK.to_owned(), Then::Close)];
+        let (upstream, _) = raw_upstream_in_turn(answers).await;
+        let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+
+        let response = send(router, request("GET", "/any")).await;
+
+        assert_eq!(response.status(), 200);
+    }
+
+    /// Nothing says which of two values the upstream means.
+    #[tokio::test]
+    async fn a_repeated_retry_after_is_ignored() {
+        let _logs = Logs::capture(Level::INFO);
+        let repeated = "HTTP/1.1 503 Service Unavailable\r\nretry-after: 3600\r\nretry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let answers = vec![
+            (repeated.to_owned(), Then::Close),
+            (OK.to_owned(), Then::Close),
+        ];
+        let (upstream, _) = raw_upstream_in_turn(answers).await;
+        let client = Client::new(UNREACHED_LIMITS);
+        let router = router_calling(client, &format!("http://{upstream}/"));
+
+        let start = Instant::now();
+        let response = send(router, request("GET", "/any")).await;
+
+        assert_eq!(response.status(), 200);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// A busy service can wake up long after a wait should have ended.
+    #[tokio::test]
+    async fn a_wait_that_ends_after_the_call_timeout_returns_the_last_response() {
+        let logs = Logs::capture(Level::INFO);
+        let unavailable = ResponseTemplate::new(503).insert_header("retry-after", "1");
+        let upstream = upstream(unavailable).await;
+        let limits = Limits {
+            call_timeout: Duration::from_millis(1500),
+            ..UNREACHED_LIMITS
+        };
+        let router = router_calling(Client::new(limits), &upstream.uri());
+        // Holds up the only thread of the test in the middle of the wait, until after the call
+        // timeout.
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+
+        let response = send(router, request("GET", "/any")).await;
+
+        assert_eq!(response.status(), 503);
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+        // No retry was made, so there is nothing to warn about.
+        let lines = logs.take();
+        assert!(
+            lines.iter().all(|line| line["level"] != "WARN"),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_invalid_or_past_retry_after_does_not_delay_a_retry() {
         let _logs = Logs::capture(Level::INFO);
 
