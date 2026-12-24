@@ -190,14 +190,14 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 1. It logs `shutting down`. For `HTTP_SHUTDOWN_DELAY_MS`, the [shutdown delay](GLOSSARY.md), it still accepts connections and serves requests, but `/readyz` returns 503, and every response has `Connection: close` and closes its connection. Only a response that switches protocols, such as to WebSockets, does not. The delay is 0 by default, which skips this step.
 2. It closes the port, so new connections are refused.
 3. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
-4. When they have all finished, it sends the [traces](#traces) and [metrics](#metrics) that still wait, if telemetry is on, and exits. Sending both takes at most 5 seconds, or what remains of the shutdown timeout if that is less. If the collector does not answer in time, what was not sent is lost, but the exit code does not change.
+4. When they have all finished, it sends the [traces](#traces) and [metrics](#metrics) that still wait, if telemetry is on, and exits. Sending both takes at most 5 seconds, or what remains of the shutdown timeout if that is less. If that fails or takes too long, it logs `telemetry flush failed` before `stopped`, and what was not sent is lost. The exit code does not change, because no request was lost.
 5. If `HTTP_SHUTDOWN_TIMEOUT_MS` expires first, 20 seconds by default, the process exits without waiting for the rest. The timeout starts when the port closes, and cannot be switched off.
 
 The longest shutdown is therefore the delay plus the timeout, and up to 20 milliseconds of cleanup if requests are cut off or stdout has stalled.
 
 A new connection whose client has sent only part of its first request's headers counts as running, until the [header timeout](#header-timeout) closes it. It has no request line if it is cut off.
 
-A second signal of either kind stops the service immediately, also during the delay.
+A second signal of either kind stops the service immediately, also during the delay or while traces and metrics are being sent.
 
 | How it ends | Log line | Exit code |
 |---|---|---|
@@ -280,10 +280,13 @@ A line can have more fields, also top-level and in `snake_case`:
 | The shutdown timeout expires | `WARN` | `shutdown timed out` | `connections`: how many were cut off |
 | A second signal arrives | `WARN` | `shutdown interrupted` | `signal`, `connections` |
 | Code panics | `ERROR` | `panic` | `error`, `location` |
+| [Exporting telemetry](#when-the-collector-is-unavailable) starts to fail | `WARN` | `telemetry export failed` | `error` |
+| An export succeeds after a failure | `INFO` | `telemetry export recovered` | None |
+| The [flush on shutdown](#graceful-shutdown) fails or runs out of time | `WARN` | `telemetry flush failed` | `error` |
 
 After either startup error the service exits with code 1 and prints nothing on stderr.
 
-`LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect.
+`LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. The OpenTelemetry library's own lines are hidden at every level, because it would write one for every failed export.
 
 ### Request lines
 
@@ -369,7 +372,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make run
 - Traces go to `/v1/traces` below that address and metrics to `/v1/metrics`, over OTLP: HTTP with protobuf. [ADR 0004](docs/adr/0004-push-telemetry-over-otlp.md) explains the choice.
 - Spans are sent every 5 seconds, or sooner if 512 are waiting. At most 2048 wait: more are dropped.
 - Metrics are sent every 60 seconds. They are totals since the process started, so the next export makes up for a failed one.
-- A collector that is down or slow does not affect requests. At a shutdown, it can [delay the exit](#graceful-shutdown) by up to 5 seconds.
+- A collector that is down or slow [does not affect requests](#when-the-collector-is-unavailable). At a shutdown, it can [delay the exit](#graceful-shutdown) by up to 5 seconds.
 - Exports ignore proxy variables such as `HTTP_PROXY`.
 - Other `OTEL_*` variables are unsupported and do not change what is exported.
 
@@ -445,6 +448,24 @@ There is one metric, OpenTelemetry's standard histogram `http.server.request.dur
 - Every request is measured, except [health checks](#health-checks), also if it is not sampled.
 - A duration ends when the response is ready to send, like `duration_ms` in the [request line](#request-lines).
 - There are no other labels. The real path, the IDs and anything else that differs between requests would add a time series for each value.
+
+### When the collector is unavailable
+
+The service starts, `/readyz` succeeds and requests are served as usual, whether the collector is down, rejects exports or accepts connections and never answers.
+
+An outage is two lines in the [logs](#logging), however long it lasts:
+
+1. `telemetry export failed`, at `WARN`, with the reason in `error`. It is written when an export fails after a success, or when the first one fails. An export is tried for up to 10 seconds.
+2. `telemetry export recovered`, at `INFO`, when an export next succeeds.
+
+Nothing is logged until something is sent, so a service that has had no requests says nothing about its collector. Traces and metrics share these lines. A collector that accepts one of them and always rejects the other, such as one that takes only traces, therefore logs both lines again and again.
+
+What is lost:
+
+| Signal | Lost |
+|---|---|
+| Traces | The spans of every failed export. Up to 2048 more wait in a queue, and further spans are dropped, without a log line. |
+| Metrics | Nothing while the process runs, because the next export has the totals since the start. If it exits before an export succeeds, what has not been sent. |
 
 ### Not included in telemetry
 

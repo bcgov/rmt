@@ -147,7 +147,9 @@ where
         } else {
             level
         };
-        *metadata.level() <= least_severe
+        // OpenTelemetry's own lines would repeat for every failed export. They are there only if
+        // some dependency turns on the library's `internal-logs` feature.
+        !metadata.target().starts_with("opentelemetry") && *metadata.level() <= least_severe
     })
     .with_max_level_hint(level.max(span_level));
 

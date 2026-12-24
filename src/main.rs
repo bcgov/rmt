@@ -1020,6 +1020,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_opentelemetry_librarys_own_lines_are_hidden_at_every_level() {
+        let logs = Logs::capture(Level::TRACE);
+
+        // As the library logs a failed export, if its `internal-logs` feature is on.
+        tracing::error!(target: "opentelemetry_sdk", "BatchSpanProcessor.ExportError");
+        tracing::warn!(target: "opentelemetry-otlp", "Export.Failed.NonRetryable");
+        tracing::debug!(target: "opentelemetry", "library");
+
+        assert_eq!(logs.take(), Vec::<Value>::new());
+    }
+
     #[tokio::test]
     async fn query_headers_and_body_are_not_logged() {
         for level in [

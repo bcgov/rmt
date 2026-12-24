@@ -3,7 +3,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     thread,
 };
 
@@ -18,6 +18,8 @@ use prost::Message;
 pub struct Collector {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<Export>>>,
+    /// Locked while no request is to be answered.
+    answering: Arc<Mutex<()>>,
 }
 
 /// One OTLP request, as it arrived.
@@ -32,17 +34,32 @@ pub struct Export {
 impl Collector {
     /// Listens on a free port until the test process ends.
     pub fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        Self::serve_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+    }
+
+    pub fn serve_on(listener: TcpListener) -> Self {
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = Arc::clone(&requests);
+        let answering = Arc::new(Mutex::new(()));
+        let gate = Arc::clone(&answering);
         thread::spawn(move || {
             for connection in listener.incoming() {
                 let received = Arc::clone(&received);
-                thread::spawn(move || serve(connection.unwrap(), &received));
+                let gate = Arc::clone(&gate);
+                thread::spawn(move || serve(connection.unwrap(), &received, &gate));
             }
         });
-        Self { address, requests }
+        Self {
+            address,
+            requests,
+            answering,
+        }
+    }
+
+    /// Answers no request until the result is dropped.
+    pub fn stall(&self) -> MutexGuard<'_, ()> {
+        self.answering.lock().unwrap()
     }
 
     /// What to set `OTEL_EXPORTER_OTLP_ENDPOINT` to.
@@ -99,7 +116,7 @@ impl Collector {
 }
 
 /// Serves requests until the client closes the connection.
-fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>) {
+fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>, answering: &Mutex<()>) {
     let mut reader = BufReader::new(connection);
     loop {
         let mut head = String::new();
@@ -123,6 +140,7 @@ fn serve(connection: TcpStream, received: &Mutex<Vec<Export>>) {
         let path = head.split(' ').nth(1).unwrap().to_owned();
         received.lock().unwrap().push(Export { path, head, body });
 
+        drop(answering.lock().unwrap());
         // An empty body is a valid OTLP response, in which nothing was rejected.
         let response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\n\
                         Content-Length: 0\r\n\r\n";
