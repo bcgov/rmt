@@ -75,15 +75,20 @@ impl Error {
             Self::Timeout => return Some("the request timed out".to_owned()),
             Self::Internal(error) => error,
         };
-        let mut causes = error.to_string();
-        let mut source = error.source();
-        while let Some(cause) = source {
-            causes.push_str(": ");
-            causes.push_str(&cause.to_string());
-            source = cause.source();
-        }
-        Some(causes)
+        Some(chain(error.as_ref()))
     }
+}
+
+/// The error and its causes, outermost first, as log lines have them.
+pub fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut causes = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        causes.push_str(": ");
+        causes.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    causes
 }
 
 /// Lets handlers use `?` on any error. For this to compile, [`Error`] must not implement

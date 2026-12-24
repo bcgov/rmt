@@ -188,14 +188,16 @@ impl Running {
         assert!(status.success(), "{status}");
     }
 
-    /// Waits for the line, which must be the next one.
-    fn wait_for_line(&mut self, message: &str) {
+    /// Waits for the line, which must be the next one, and returns it.
+    fn wait_for_line(&mut self, message: &str) -> Value {
         let line = self.stdout.recv_timeout(EXIT_TIMEOUT).unwrap();
         assert!(
             line.contains(&format!(r#""message":"{message}""#)),
             "{line}"
         );
+        let value = serde_json::from_str(&line).unwrap();
         self.read.push(line);
+        value
     }
 
     /// Waits until the service exits by itself. Returns its exit code, which is `None` if a
@@ -954,10 +956,7 @@ fn a_stalled_collector_delays_the_exit_by_five_seconds_or_the_shutdown_timeout()
         let (code, lines) = running.wait_for_exit();
         let elapsed = started.elapsed();
         assert_eq!(code, Some(0), "{lines:?}");
-        assert_eq!(
-            messages(&lines),
-            ["listening", "request", "shutting down", "stopped"]
-        );
+        assert_flush_failed(&lines, "ran out of time");
         let limit = Duration::from_millis(limit);
         assert!(elapsed >= limit, "{elapsed:?} for {limit:?}");
         assert!(
@@ -965,6 +964,33 @@ fn a_stalled_collector_delays_the_exit_by_five_seconds_or_the_shutdown_timeout()
             "{elapsed:?} for {limit:?}"
         );
     }
+}
+
+/// The only line about telemetry is the one about the flush, before `stopped`.
+fn assert_flush_failed(lines: &[Value], error: &str) {
+    assert_eq!(
+        messages(lines),
+        [
+            "listening",
+            "request",
+            "shutting down",
+            "telemetry flush failed",
+            "stopped"
+        ]
+    );
+    assert_eq!(lines[3]["level"], "WARN");
+    let logged = lines[3]["error"].as_str().unwrap();
+    assert!(logged.contains(error), "{logged}");
+}
+
+#[test]
+fn a_flush_to_a_collector_that_is_down_is_logged() {
+    // Nothing listens there.
+    let variables = [(ENDPOINT, "http://127.0.0.1:1")];
+
+    let (_, lines) = serve_and_stop(&variables, &[GET_ROOT]);
+
+    assert_flush_failed(&lines, "refused");
 }
 
 #[test]
@@ -1040,4 +1066,114 @@ fn a_request_with_a_traceparent_continues_the_callers_trace() {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Takes about 15 seconds, because spans are sent every 5.
+#[test]
+fn an_outage_is_logged_once_when_it_starts_and_once_when_it_ends() {
+    let address = free_address();
+    let endpoint = format!("http://{address}");
+    let (service, mut running) = start(&[(ENDPOINT, &endpoint), ("LOG_LEVEL", "trace")]);
+    let ready = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    assert_greeting(&send(service, GET_ROOT).unwrap());
+    let response = send(service, ready).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    running.wait_for_line("request");
+    running.wait_for_line("request");
+    let failure = running.wait_for_line("telemetry export failed");
+    // A second export fails too, without a line.
+    assert_greeting(&send(service, GET_ROOT).unwrap());
+    running.wait_for_line("request");
+    thread::sleep(Duration::from_secs(6));
+
+    let collector = Collector::serve_on(TcpListener::bind(address).unwrap());
+    assert_greeting(&send(service, GET_ROOT).unwrap());
+    running.wait_for_line("request");
+    let recovery = running.wait_for_line("telemetry export recovered");
+    running.signal("TERM");
+
+    let (code, lines) = running.wait_for_exit();
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(
+        messages(&lines)[lines.len() - 2..],
+        ["shutting down", "stopped"]
+    );
+    assert!(!collector.spans().is_empty());
+    assert_eq!(failure["level"], "WARN");
+    let error = failure["error"].as_str().unwrap();
+    assert!(error.contains("refused"), "{error}");
+    assert_eq!(recovery["level"], "INFO");
+}
+
+#[test]
+fn spans_that_do_not_fit_in_the_queue_are_dropped_without_delaying_requests() {
+    let collector = Collector::start();
+    let stalled = collector.stall();
+    let (address, running) = start(&[(ENDPOINT, &collector.endpoint())]);
+    // More than one export of 512 and a queue of 2048 can hold.
+    let requests = 3000;
+
+    let started = Instant::now();
+    for _ in 0..requests {
+        assert_greeting(&send(address, GET_ROOT).unwrap());
+    }
+    // Shorter than the time that one export can take.
+    assert!(started.elapsed() < Duration::from_secs(8));
+    drop(stalled);
+    running.signal("TERM");
+
+    let (code, lines) = running.wait_for_exit();
+    assert_eq!(code, Some(0), "{:?}", lines.last());
+    let spans = collector.spans().len();
+    assert!((2048..=2048 + 512).contains(&spans), "{spans}");
+}
+
+#[test]
+fn a_flush_that_the_collector_rejects_is_logged() {
+    let collector = Collector::start();
+    // A collector can quote what it rejects, such as a span's `tracestate`.
+    collector.answer_partial_success(1, "invalid state vendor=state-marker");
+
+    let (_, lines) = serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
+
+    assert_flush_failed(&lines, "the collector rejected 1 ");
+    assert!(!format!("{lines:?}").contains("state-marker"), "{lines:?}");
+    // Once for each signal: a partial success is not retried.
+    assert_eq!(collector.exports().len(), 2);
+}
+
+/// Such as a page from a proxy that sends exports to a user interface.
+#[test]
+fn a_response_that_cannot_be_read_is_a_failed_export() {
+    let collector = Collector::start();
+    collector.answer_with("<html>wrong endpoint</html>");
+
+    let (_, lines) = serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
+
+    assert_flush_failed(&lines, "could not be read");
+}
+
+/// Takes about 15 seconds, because spans are sent every 5.
+#[test]
+fn an_outage_lasts_while_the_collector_rejects_spans() {
+    let collector = Collector::start();
+    collector.answer_partial_success(1, "too old");
+    let (address, mut running) = start(&[(ENDPOINT, &collector.endpoint())]);
+
+    send(address, GET_ROOT).unwrap();
+    running.wait_for_line("request");
+    let failure = running.wait_for_line("telemetry export failed");
+    send(address, GET_ROOT).unwrap();
+    running.wait_for_line("request");
+    thread::sleep(Duration::from_secs(6));
+    // A warning, with nothing rejected, is a success.
+    collector.answer_partial_success(0, "slow down");
+    send(address, GET_ROOT).unwrap();
+    // Had the second export counted as a success, the recovery would be logged before this.
+    running.wait_for_line("request");
+    running.wait_for_line("telemetry export recovered");
+
+    let error = failure["error"].as_str().unwrap();
+    assert!(error.contains("rejected 1"), "{error}");
 }

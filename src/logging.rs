@@ -30,6 +30,15 @@ pub struct TraceIds {
     pub span_id: String,
 }
 
+/// The targets of the OpenTelemetry library's own log lines, which would repeat for every failed
+/// export. It writes them only if some dependency turns on its `internal-logs` feature.
+const LIBRARY_TARGETS: [&str; 4] = [
+    "opentelemetry",
+    "opentelemetry-http",
+    "opentelemetry-otlp",
+    "opentelemetry_sdk",
+];
+
 /// Logs everything up to `level`, from the service and its libraries, as flat JSON on stdout.
 /// Gives spans to `tracer`, if there is one.
 ///
@@ -147,7 +156,9 @@ where
         } else {
             level
         };
-        *metadata.level() <= least_severe
+        // Not by prefix, which an application's own target can share.
+        let from_library = metadata.is_event() && LIBRARY_TARGETS.contains(&metadata.target());
+        !from_library && *metadata.level() <= least_severe
     })
     .with_max_level_hint(level.max(span_level));
 

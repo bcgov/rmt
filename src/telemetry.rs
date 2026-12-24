@@ -2,7 +2,15 @@
 //!
 //! Handlers need nothing from here: spans that they create with `tracing` are exported too.
 
-use std::{collections::HashMap, mem::ManuallyDrop, str::FromStr, thread, time::Duration};
+mod export_status;
+
+use std::{
+    collections::HashMap,
+    mem::ManuallyDrop,
+    str::FromStr,
+    thread,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -25,6 +33,9 @@ use opentelemetry_http::{HttpClient, HttpError};
 use opentelemetry_otlp::{
     MetricExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
 };
+use opentelemetry_proto::tonic::collector::{
+    metrics::v1::ExportMetricsServiceResponse, trace::v1::ExportTraceServiceResponse,
+};
 use opentelemetry_sdk::{
     Resource,
     metrics::{PeriodicReader, SdkMeterProvider, Temporality},
@@ -34,6 +45,7 @@ use opentelemetry_sdk::{
         BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracer, SdkTracerProvider, SpanLimits,
     },
 };
+use prost::Message;
 use tokio::{
     runtime::{Builder, Runtime},
     sync::oneshot,
@@ -43,7 +55,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{Layer, filter::filter_fn, registry::LookupSpan};
 use uuid::Uuid;
 
+use export_status::{ExportStatus, LastFailure, Watched};
+
 use crate::{
+    error,
     headers::single_value,
     health,
     logging::{RequestIds, TraceIds},
@@ -68,6 +83,8 @@ const QUEUE_SIZE: usize = 2048;
 const BATCH_SIZE: usize = 512;
 /// The most bytes read of a collector's response, which should be nearly empty.
 const RESPONSE_LIMIT: usize = 64 * 1024;
+/// What is logged for a response that is not OTLP, such as a web page.
+const UNREADABLE: &str = "the collector's response could not be read";
 /// The most bytes of a text that the client chose, such as the path. Bounds the memory of spans
 /// that wait while the collector is down.
 const TEXT_LIMIT: usize = 1024;
@@ -78,6 +95,7 @@ pub struct Telemetry {
     /// Dropping the last handle sends what waits and blocks for up to 5 seconds, which would
     /// delay an exit that does not flush. So only [`Telemetry::flush`] drops it.
     metrics: ManuallyDrop<SdkMeterProvider>,
+    status: ExportStatus,
 }
 
 impl Telemetry {
@@ -86,15 +104,22 @@ impl Telemetry {
     /// The library reads `OTEL_*` variables for anything that is not set here, so set everything
     /// that it allows. [`ExportClient`] removes the headers that they add.
     pub fn start(endpoint: &str) -> Self {
+        let status = ExportStatus::default();
+        let last_failure = LastFailure::default();
         let exporter = SpanExporter::builder()
             .with_http()
-            .with_http_client(ExportClient::new())
+            .with_http_client(ExportClient::new(last_failure.clone(), rejected_spans))
             .with_endpoint(traces_url(endpoint))
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(EXPORT_TIMEOUT)
             .build()
             // Without the library's error, which contains the endpoint.
             .unwrap_or_else(|_| panic!("a valid endpoint should be enough for the exporter"));
+        let exporter = Watched {
+            exporter,
+            status: status.clone(),
+            last_failure,
+        };
         let batches = BatchConfigBuilder::default()
             .with_max_queue_size(QUEUE_SIZE)
             .with_max_export_batch_size(BATCH_SIZE)
@@ -112,9 +137,13 @@ impl Telemetry {
             .with_resource(resource.clone())
             .build();
 
+        let last_failure = LastFailure::default();
         let exporter = MetricExporter::builder()
             .with_http()
-            .with_http_client(ExportClient::new())
+            .with_http_client(ExportClient::new(
+                last_failure.clone(),
+                rejected_data_points,
+            ))
             .with_endpoint(metrics_url(endpoint))
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(EXPORT_TIMEOUT)
@@ -122,6 +151,11 @@ impl Telemetry {
             .with_temporality(Temporality::Cumulative)
             .build()
             .unwrap_or_else(|_| panic!("a valid endpoint should be enough for the exporter"));
+        let exporter = Watched {
+            exporter,
+            status: status.clone(),
+            last_failure,
+        };
         let reader = PeriodicReader::builder(exporter)
             .with_interval(METRIC_INTERVAL)
             .build();
@@ -132,6 +166,7 @@ impl Telemetry {
         Self {
             traces,
             metrics: ManuallyDrop::new(metrics),
+            status,
         }
     }
 
@@ -144,17 +179,38 @@ impl Telemetry {
     }
 
     /// Sends the spans and metrics that still wait, both at once, and stops. Gives up after
-    /// `limit`.
+    /// `limit`. Logs one line if anything could not be sent.
     pub async fn flush(self, limit: Duration) {
-        let Self { traces, metrics } = self;
+        let Self {
+            traces,
+            metrics,
+            status,
+        } = self;
         let metrics = ManuallyDrop::into_inner(metrics);
-        let traces = on_thread(move || drop(traces.shutdown_with_timeout(limit)));
-        let metrics = on_thread(move || drop(metrics.shutdown_with_timeout(limit)));
-        let both = async {
-            let _ = traces.await;
-            let _ = metrics.await;
+        status.start_flush();
+        let started = Instant::now();
+        let traces = on_thread(move || traces.shutdown_with_timeout(limit));
+        let metrics = on_thread(move || metrics.shutdown_with_timeout(limit));
+        let both = async { [traces.await, metrics.await] };
+        let results = tokio::time::timeout(limit, both).await;
+
+        // An export's own failure says the most. The library does not return it for spans.
+        let error = if let Some(failure) = status.flush_failure() {
+            Some(failure.to_owned())
+        } else if started.elapsed() >= limit {
+            Some("ran out of time".to_owned())
+        } else {
+            results.ok().into_iter().flatten().find_map(|result| {
+                match result {
+                    Ok(result) => result.err().map(|error| error.to_string()),
+                    // The thread panicked, which has its own line.
+                    Err(error) => Some(error.to_string()),
+                }
+            })
         };
-        let _ = tokio::time::timeout(limit, both).await;
+        if let Some(error) = error {
+            tracing::warn!(error, "telemetry flush failed");
+        }
     }
 }
 
@@ -162,11 +218,10 @@ impl Telemetry {
 ///
 /// Not `spawn_blocking`, because dropping a runtime waits for that, and a collector can stall for
 /// longer than the shutdown allows.
-fn on_thread(call: impl FnOnce() + Send + 'static) -> oneshot::Receiver<()> {
+fn on_thread<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
     let (done, returned) = oneshot::channel();
     thread::spawn(move || {
-        call();
-        let _ = done.send(());
+        let _ = done.send(call());
     });
     returned
 }
@@ -231,10 +286,14 @@ fn service() -> Resource {
 struct ExportClient {
     runtime: Runtime,
     client: Client<HttpConnector, Full<Bytes>>,
+    /// Why the last request failed.
+    last_failure: LastFailure,
+    /// Reads what a response rejected.
+    rejection: fn(&[u8]) -> Option<String>,
 }
 
 impl ExportClient {
-    fn new() -> Self {
+    fn new(last_failure: LastFailure, rejection: fn(&[u8]) -> Option<String>) -> Self {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
@@ -244,7 +303,12 @@ impl ExportClient {
             // has closed an idle connection.
             .pool_max_idle_per_host(0)
             .build_http();
-        Self { runtime, client }
+        Self {
+            runtime,
+            client,
+            last_failure,
+            rejection,
+        }
     }
 }
 
@@ -267,12 +331,50 @@ impl HttpClient for ExportClient {
             let body = Limited::new(body, RESPONSE_LIMIT).collect().await?;
             Ok(http::Response::from_parts(parts, body.to_bytes()))
         };
+        self.last_failure.take();
         // Without the client's log lines, which would describe every export.
-        tracing::subscriber::with_default(NoSubscriber::new(), || {
+        let response = tracing::subscriber::with_default(NoSubscriber::new(), || {
             self.runtime
                 .block_on(async { tokio::time::timeout(EXPORT_TIMEOUT, exchange).await })
-        })?
+        })
+        .map_err(HttpError::from)
+        .and_then(|response| response);
+        let failure = match &response {
+            Ok(response) if response.status().is_success() => (self.rejection)(response.body()),
+            // The library's error has the status.
+            Ok(_) => None,
+            Err(error) => Some(error::chain(&**error)),
+        };
+        if let Some(failure) = failure {
+            self.last_failure.set(failure);
+        }
+        response
     }
+}
+
+/// Why a successful response to an export of traces still means that it failed, if it does.
+fn rejected_spans(body: &[u8]) -> Option<String> {
+    let Ok(response) = ExportTraceServiceResponse::decode(body) else {
+        return Some(UNREADABLE.to_owned());
+    };
+    rejection(response.partial_success?.rejected_spans, "spans")
+}
+
+/// The same as [`rejected_spans`], for metrics.
+fn rejected_data_points(body: &[u8]) -> Option<String> {
+    let Ok(response) = ExportMetricsServiceResponse::decode(body) else {
+        return Some(UNREADABLE.to_owned());
+    };
+    rejection(
+        response.partial_success?.rejected_data_points,
+        "data points",
+    )
+}
+
+/// Nothing rejected is a success, even with a warning in the message.
+fn rejection(rejected: i64, items: &str) -> Option<String> {
+    // Without the collector's message, which can quote what it rejected, such as `tracestate`.
+    (rejected > 0).then(|| format!("the collector rejected {rejected} {items}"))
 }
 
 /// The least severe spans that are exported, whatever `LOG_LEVEL` is.
