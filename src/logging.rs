@@ -1,14 +1,18 @@
 use std::{io, sync::mpsc, thread};
 
+use opentelemetry_sdk::trace::SdkTracer;
 use tokio::sync::oneshot;
-use tracing::{Level, Span, Subscriber, level_filters::LevelFilter};
+use tracing::{Level, Span, Subscriber};
 use tracing_subscriber::{
     Registry,
+    filter::filter_fn,
     fmt::MakeWriter,
     layer::SubscriberExt,
     registry::{LookupSpan, SpanRef},
     util::SubscriberInitExt,
 };
+
+use crate::telemetry;
 
 /// The IDs on every line written during a request. See `GLOSSARY.md`.
 #[derive(Clone)]
@@ -18,11 +22,18 @@ pub struct RequestIds {
 }
 
 /// Logs everything up to `level`, from the service and its libraries, as flat JSON on stdout.
+/// Gives spans to `tracer`, if there is one.
 ///
 /// Also installs [`report_panics`]. Call once, at startup.
-pub fn init(level: Level) {
-    subscriber(level, std::io::stdout).init();
+pub fn init(level: Level, tracer: Option<SdkTracer>) {
+    subscriber(level, std::io::stdout, tracer).init();
     report_panics();
+}
+
+/// Logs what `start` does, although [`init`] has not been called yet. Reports its panics too.
+pub fn while_starting<T>(level: Level, start: impl FnOnce() -> T) -> T {
+    report_panics();
+    tracing::subscriber::with_default(subscriber(level, std::io::stdout, None), start)
 }
 
 /// Writes log lines from a thread of its own, so that the thread that logs them never waits.
@@ -86,7 +97,11 @@ pub fn report_panics() {
 }
 
 /// The same logs as [`init`], written to `writer`.
-pub fn subscriber<W>(level: Level, writer: W) -> impl Subscriber + Send + Sync
+pub fn subscriber<W>(
+    level: Level,
+    writer: W,
+    tracer: Option<SdkTracer>,
+) -> impl Subscriber + Send + Sync
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
@@ -104,8 +119,25 @@ where
         request_ids(span).map(|ids| ids.correlation_id)
     });
 
+    // Also lets exported spans through that are less severe than `level`. They must lead to their
+    // request's IDs, because a task that continues one has no other link to them.
+    let span_level = match tracer {
+        Some(_) => level.max(telemetry::SPAN_LEVEL),
+        None => level,
+    };
+    let enabled = filter_fn(move |metadata| {
+        let least_severe = if metadata.is_span() {
+            span_level
+        } else {
+            level
+        };
+        *metadata.level() <= least_severe
+    })
+    .with_max_level_hint(span_level);
+
     tracing_subscriber::registry()
-        .with(LevelFilter::from_level(level))
+        .with(tracer.map(telemetry::layer))
+        .with(enabled)
         .with(json)
 }
 
@@ -115,7 +147,7 @@ where
 /// line and lets a nested span replace the IDs.
 pub fn request_span(ids: RequestIds) -> Span {
     // At any other level, a less verbose `LOG_LEVEL` would disable the span and lose the IDs.
-    let span = tracing::error_span!("request");
+    let span = tracing::error_span!("request", otel.kind = "server");
     span.with_subscriber(|(id, dispatch)| {
         if let Some(span) = dispatch
             .downcast_ref::<Registry>()

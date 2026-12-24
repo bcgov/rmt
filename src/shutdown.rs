@@ -87,6 +87,9 @@ const CLEANUP_LIMIT: Duration = Duration::from_millis(20);
 ///
 /// Starts `stopping`, which the router of `server` must share, when the signal arrives.
 ///
+/// Once every request has finished, runs `flush` with the time that it can take, to send what the
+/// requests have left behind. It must not block.
+///
 /// Run it on a runtime that no handler uses, on a thread whose log lines go through `logs`.
 /// Otherwise blocking code or a stalled stdout can delay it.
 pub async fn serve_until_stopped(
@@ -95,6 +98,7 @@ pub async fn serve_until_stopped(
     stopping: Stopping,
     times: ShutdownTimes,
     logs: BackgroundWriter,
+    flush: impl AsyncFnOnce(Duration),
     mut next_signal: impl AsyncFnMut() -> StopSignal,
 ) -> ExitCode {
     let signal = tokio::select! {
@@ -126,6 +130,11 @@ pub async fn serve_until_stopped(
     tokio::select! {
         biased;
         () = server.closed() => {
+            tokio::select! {
+                biased;
+                () = flush(deadline.saturating_duration_since(Instant::now())) => {}
+                signal = next_signal() => return interrupt(signal, &server, &logs).await,
+            }
             tracing::info!("stopped");
             tokio::select! {
                 biased;

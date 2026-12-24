@@ -2,6 +2,8 @@
 
 mod common;
 // Not in `common`, because its other users would get unused code warnings.
+#[path = "common/collector.rs"]
+mod collector;
 #[path = "common/http.rs"]
 mod http;
 
@@ -17,9 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use collector::{Collector, attribute};
 use common::{SERVICE, log_lines};
 use http::{GET_ROOT, assert_greeting, send};
+use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use serde_json::Value;
+use uuid::Uuid;
 
 const START_ATTEMPTS: usize = 5;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -580,4 +585,326 @@ fn a_stalled_stdout_does_not_delay_the_exit() {
         assert_eq!(status.code(), Some(1));
         drop(stalled);
     }
+}
+
+const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+
+/// Starts the service, sends it the requests and stops it with a signal, which must succeed.
+/// Returns the responses and the log lines.
+fn serve_and_stop(variables: &[(&str, &str)], requests: &[&str]) -> (Vec<String>, Vec<Value>) {
+    let (address, running) = start(variables);
+    let responses = requests
+        .iter()
+        .map(|request| send(address, request).unwrap())
+        .collect();
+    running.signal("TERM");
+    let (code, lines) = running.wait_for_exit();
+    assert_eq!(code, Some(0), "{lines:?}");
+    (responses, lines)
+}
+
+#[test]
+fn a_request_arrives_at_the_collector_as_a_span_of_this_service() {
+    let collector = Collector::start();
+    let mut instances = Vec::new();
+
+    for _ in 0..2 {
+        let (responses, lines) = serve_and_stop(&[(ENDPOINT, &collector.endpoint())], &[GET_ROOT]);
+
+        assert_greeting(&responses[0]);
+        assert_eq!(
+            messages(&lines),
+            ["listening", "request", "shutting down", "stopped"]
+        );
+        let exports = collector.resource_spans();
+        assert_eq!(exports.len(), instances.len() + 1);
+        let service = &exports
+            .last()
+            .unwrap()
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes;
+        assert_eq!(
+            attribute(service, "service.name").unwrap(),
+            env!("CARGO_PKG_NAME")
+        );
+        assert_eq!(
+            attribute(service, "service.version").unwrap(),
+            env!("CARGO_PKG_VERSION")
+        );
+        let instance = attribute(service, "service.instance.id").unwrap();
+        assert_eq!(Uuid::parse_str(&instance).unwrap().get_version_num(), 4);
+        assert!(!instances.contains(&instance), "{instance} was used twice");
+        instances.push(instance);
+    }
+
+    let spans = collector.spans();
+    assert_eq!(spans.len(), 2);
+    for span in spans {
+        assert_eq!(span.name, "GET /");
+        assert_eq!(span.kind(), SpanKind::Server);
+    }
+    for export in collector.exports() {
+        assert_eq!(export.path, "/v1/traces");
+    }
+}
+
+#[test]
+fn without_an_endpoint_nothing_is_exported() {
+    let collector = Collector::start();
+    // Neither may turn telemetry on.
+    let variables = [
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &*collector.endpoint()),
+        ("OTEL_TRACES_EXPORTER", "otlp"),
+    ];
+
+    let (_, lines) = serve_and_stop(&variables, &[GET_ROOT]);
+
+    assert_eq!(
+        messages(&lines),
+        ["listening", "request", "shutting down", "stopped"]
+    );
+    assert!(collector.exports().is_empty());
+}
+
+#[test]
+fn an_invalid_endpoint_is_logged_without_its_value() {
+    // Valid by itself, but too long for a URL once the path for traces is added.
+    let too_long = format!("{:a<65530}", "http://collector/secret/");
+    for value in [
+        "",
+        "https://secret-host",
+        "http://user:secret@collector",
+        &too_long,
+    ] {
+        let output = service(&[(ENDPOINT, value)]).output().unwrap();
+
+        assert_startup_failure(&output);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+        let lines = log_lines(&output.stdout);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["level"], "ERROR");
+        assert_eq!(lines[0]["message"], "invalid configuration");
+        assert_eq!(lines[0]["variable"], ENDPOINT);
+    }
+}
+
+#[test]
+fn spans_go_below_the_path_of_the_endpoint() {
+    for (path, expected) in [
+        ("/", "/v1/traces"),
+        ("/some/path", "/some/path/v1/traces"),
+        ("/some/path/", "/some/path/v1/traces"),
+    ] {
+        let collector = Collector::start();
+        let endpoint = collector.endpoint() + path;
+
+        serve_and_stop(&[(ENDPOINT, &endpoint)], &[GET_ROOT]);
+
+        let exports = collector.exports();
+        assert_eq!(exports.len(), 1, "{path}");
+        assert_eq!(exports[0].path, expected);
+    }
+}
+
+#[test]
+fn other_telemetry_and_proxy_variables_have_no_effect() {
+    let collector = Collector::start();
+    // Nothing listens there.
+    let nowhere = "http://127.0.0.1:1";
+
+    serve_and_stop(
+        &[
+            (ENDPOINT, &collector.endpoint()),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", nowhere),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "0"),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "x-other=header-marker,content-type=header-marker",
+            ),
+            ("OTEL_SDK_DISABLED", "true"),
+            ("OTEL_TRACES_SAMPLER", "always_off"),
+            ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "0"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "0"),
+            ("OTEL_SERVICE_NAME", "other"),
+            (
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service.version=other,team=other",
+            ),
+            ("HTTP_PROXY", nowhere),
+            ("http_proxy", nowhere),
+            ("ALL_PROXY", nowhere),
+            ("all_proxy", nowhere),
+        ],
+        &[GET_ROOT],
+    );
+
+    let spans = collector.spans();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(attribute(&spans[0].attributes, "url.path").unwrap(), "/");
+    let resource = collector.resource_spans().remove(0).resource.unwrap();
+    assert!(!format!("{resource:?}").contains("other"), "{resource:?}");
+    let head = collector.exports().remove(0).head.to_lowercase();
+    assert!(!head.contains("marker"), "{head}");
+    assert!(
+        head.contains("content-type: application/x-protobuf\r\n"),
+        "{head}"
+    );
+}
+
+/// The tests in `src/main.rs` cover a handler that fails or logs, which no route of the program
+/// does.
+#[test]
+fn query_headers_body_and_client_do_not_reach_the_collector() {
+    let collector = Collector::start();
+    let body = "body-marker";
+    let request = format!(
+        "POST /unknown?token=query-marker HTTP/1.1\r\nHost: host-marker\r\n\
+         Connection: close\r\nAuthorization: header-marker\r\nUser-Agent: agent-marker\r\n\
+         X-Forwarded-For: client-marker\r\nX-Request-ID: id-marker\r\n\
+         X-Correlation-ID: checkout-42\r\nBaggage: key=baggage-marker\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+
+    serve_and_stop(
+        &[(ENDPOINT, &collector.endpoint()), ("LOG_LEVEL", "trace")],
+        &[&request],
+    );
+
+    let spans = collector.spans();
+    assert_eq!(spans.len(), 1);
+    let mut names: Vec<_> = spans[0].attributes.iter().map(|a| &*a.key).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "correlation_id",
+            "http.request.method",
+            "http.response.status_code",
+            "network.protocol.version",
+            "request_id",
+            "url.path",
+            "url.scheme",
+        ]
+    );
+    for export in collector.exports() {
+        for part in [export.head.as_bytes(), &export.body] {
+            let text = String::from_utf8_lossy(part);
+            assert!(!text.contains("marker"), "{text}");
+        }
+        assert!(String::from_utf8_lossy(&export.body).contains("checkout-42"));
+    }
+}
+
+#[test]
+fn the_log_level_does_not_change_traces_and_exports_are_not_logged() {
+    for (level, expected) in [
+        ("error", &[][..]),
+        (
+            "trace",
+            &["listening", "request", "shutting down", "stopped"],
+        ),
+    ] {
+        let collector = Collector::start();
+        // A name, so that resolving it could be logged too.
+        let endpoint = collector.endpoint().replace("127.0.0.1", "localhost");
+        let address = free_address();
+        let mut running = Running::start(
+            &[(ENDPOINT, &endpoint), ("LOG_LEVEL", level)],
+            address.port(),
+        );
+        first_response(&mut running, address, GET_ROOT).expect("the service should start");
+
+        running.signal("TERM");
+
+        let (code, lines) = running.wait_for_exit();
+        assert_eq!(code, Some(0), "{lines:?}");
+        assert_eq!(messages(&lines), expected);
+        assert_eq!(collector.spans().len(), 1, "{level}");
+    }
+}
+
+#[test]
+fn spans_are_exported_while_the_service_runs() {
+    let collector = Collector::start();
+    let (address, _running) = start(&[(ENDPOINT, &collector.endpoint())]);
+    // Twice, because the collector may have closed the first connection.
+    for sent in 1..=2 {
+        send(address, GET_ROOT).unwrap();
+
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        while collector.spans().len() < sent {
+            assert!(Instant::now() < deadline, "export {sent} is missing");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// An address that accepts connections but never answers.
+fn stalled_collector() -> (TcpListener, String) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    (listener, endpoint)
+}
+
+#[test]
+fn a_stalled_collector_delays_the_exit_by_five_seconds_or_the_shutdown_timeout() {
+    for (timeout, limit) in [("60000", 5000), ("300", 300)] {
+        let (_listener, endpoint) = stalled_collector();
+        let variables = [
+            (ENDPOINT, &*endpoint),
+            ("HTTP_SHUTDOWN_TIMEOUT_MS", timeout),
+        ];
+        let (address, running) = start(&variables);
+        send(address, GET_ROOT).unwrap();
+
+        let started = Instant::now();
+        running.signal("TERM");
+
+        let (code, lines) = running.wait_for_exit();
+        let elapsed = started.elapsed();
+        assert_eq!(code, Some(0), "{lines:?}");
+        assert_eq!(
+            messages(&lines),
+            ["listening", "request", "shutting down", "stopped"]
+        );
+        let limit = Duration::from_millis(limit);
+        assert!(elapsed >= limit, "{elapsed:?} for {limit:?}");
+        assert!(
+            elapsed < limit + Duration::from_secs(1),
+            "{elapsed:?} for {limit:?}"
+        );
+    }
+}
+
+#[test]
+fn a_second_signal_stops_the_service_while_the_collector_stalls() {
+    let (_listener, endpoint) = stalled_collector();
+    let (address, mut running) = start(&[(ENDPOINT, &endpoint)]);
+    send(address, GET_ROOT).unwrap();
+    running.wait_for_line("request");
+    running.signal("TERM");
+    running.wait_for_line("shutting down");
+    // The flush has started, because nothing else is left to wait for.
+    thread::sleep(Duration::from_millis(100));
+
+    let interrupted = Instant::now();
+    running.signal("INT");
+
+    let (code, lines) = running.wait_for_exit();
+    assert!(interrupted.elapsed() < Duration::from_secs(1));
+    assert_eq!(code, Some(1), "{lines:?}");
+    assert_eq!(
+        messages(&lines),
+        [
+            "listening",
+            "request",
+            "shutting down",
+            "shutdown interrupted"
+        ]
+    );
 }

@@ -10,6 +10,14 @@ use axum::{
 
 use crate::{error::Error, request_log::Quiet, shutdown::Stopping};
 
+pub const LIVEZ: &str = "/livez";
+pub const READYZ: &str = "/readyz";
+
+/// Whether the route is a health check, which telemetry leaves out.
+pub fn is_check(route: &str) -> bool {
+    [LIVEZ, READYZ].contains(&route)
+}
+
 /// Liveness. Never check a dependency here: its outage would restart every instance.
 pub async fn livez() -> Response {
     ok()

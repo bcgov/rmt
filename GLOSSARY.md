@@ -12,6 +12,14 @@ _Avoid_: Trace ID, call ID
 The identity of a whole operation, created by the first service it reaches and carried unchanged through every later service and message.
 _Avoid_: Trace ID, transaction ID, operation ID
 
+**Telemetry**:
+The traces and metrics that a service sends out about its own behaviour. Logs are not part of it.
+_Avoid_: Observability, which also covers logs; instrumentation, which is the code that produces it
+
+**Trace ID**:
+The identity of one recorded call tree across services, continued from the caller when it sends one. One operation can span several traces, and a trace may not be recorded at all.
+_Avoid_: Correlation ID, request ID
+
 **Request timeout**:
 The longest a service may take from receiving a request's headers to having its response ready.
 _Avoid_: Deadline, which suggests a limit shared across services

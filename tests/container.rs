@@ -125,7 +125,8 @@ impl Compose {
         let mut command = Command::new("sh");
         // Settings in the developer's shell would reach the container too.
         for (name, _) in env::vars_os() {
-            if name.to_string_lossy().starts_with("HTTP_") {
+            let name_text = name.to_string_lossy();
+            if name_text.starts_with("HTTP_") || name_text.starts_with("OTEL_") {
                 command.env_remove(name);
             }
         }

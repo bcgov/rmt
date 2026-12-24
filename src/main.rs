@@ -6,6 +6,7 @@ mod logging;
 mod request_log;
 mod server;
 mod shutdown;
+mod telemetry;
 
 #[cfg(test)]
 #[path = "../tests/common/log_lines.rs"]
@@ -32,6 +33,7 @@ use error::Error;
 use logging::BackgroundWriter;
 use server::Server;
 use shutdown::{ShutdownTimes, Signals, Stopping};
+use telemetry::Telemetry;
 
 /// How long a client can take to send a request's headers. Also closes idle connections, so a
 /// proxy's idle timeout should be shorter.
@@ -42,7 +44,7 @@ fn main() -> ExitCode {
     let config = match Config::load(|name| std::env::var_os(name)) {
         Ok(config) => config,
         Err(invalid) => {
-            logging::init(Config::default().log_level);
+            logging::init(Config::default().log_level, None);
             for setting in invalid {
                 tracing::error!(
                     variable = setting.name,
@@ -54,14 +56,18 @@ fn main() -> ExitCode {
         }
     };
 
-    logging::init(config.log_level);
+    // Before the final logging, which needs its tracer.
+    let telemetry = logging::while_starting(config.log_level, || {
+        config.otlp_endpoint.as_deref().map(Telemetry::start)
+    });
+    logging::init(config.log_level, telemetry.as_ref().map(Telemetry::tracer));
 
     // Handlers run on `workers`. Signals and the shutdown have a runtime of their own, on
     // this thread, because handlers that run blocking code can stop every worker.
     let workers = runtime(&mut Builder::new_multi_thread());
     let supervisor = runtime(&mut Builder::new_current_thread());
 
-    let code = serve(config, workers.handle(), &supervisor);
+    let code = serve(config, telemetry, workers.handle(), &supervisor);
     // Dropping it instead would wait for blocking code.
     workers.shutdown_background();
     code
@@ -74,7 +80,12 @@ fn runtime(builder: &mut Builder) -> Runtime {
         .expect("the async runtime should start")
 }
 
-fn serve(config: Config, workers: &Handle, supervisor: &Runtime) -> ExitCode {
+fn serve(
+    config: Config,
+    telemetry: Option<Telemetry>,
+    workers: &Handle,
+    supervisor: &Runtime,
+) -> ExitCode {
     // Before the port opens, so that no signal is missed once `listening` is logged.
     let mut signals = supervisor
         .block_on(async { Signals::listen() })
@@ -95,10 +106,11 @@ fn serve(config: Config, workers: &Handle, supervisor: &Runtime) -> ExitCode {
     // From here on, this thread must not wait for anything but the shutdown.
     let logs = BackgroundWriter::start(std::io::stdout());
     let writer = logs.clone();
-    let _logging =
-        tracing::subscriber::set_default(logging::subscriber(config.log_level, move || {
-            writer.clone()
-        }));
+    let _logging = tracing::subscriber::set_default(logging::subscriber(
+        config.log_level,
+        move || writer.clone(),
+        None,
+    ));
 
     let stopping = Stopping::default();
     let server = Server::new(
@@ -119,6 +131,11 @@ fn serve(config: Config, workers: &Handle, supervisor: &Runtime) -> ExitCode {
             timeout: config.shutdown_timeout,
         },
         logs,
+        async |remaining| {
+            if let Some(telemetry) = telemetry {
+                telemetry.flush(remaining.min(telemetry::FLUSH_LIMIT)).await;
+            }
+        },
         async || signals.next().await,
     ))
 }
@@ -131,8 +148,8 @@ fn router(request_timeout: Duration, request_body_limit: usize, stopping: Stoppi
 fn routes(stopping: Stopping) -> Router {
     Router::new()
         .route("/", get(greet))
-        .route("/livez", get(health::livez))
-        .route("/readyz", get(health::readyz))
+        .route(health::LIVEZ, get(health::livez))
+        .route(health::READYZ, get(health::readyz))
         .with_state(stopping)
 }
 
@@ -214,6 +231,8 @@ mod tests {
     };
     use futures_util::{StreamExt, stream};
     use hyper::body::{Frame, SizeHint};
+    use opentelemetry::trace::{SpanId, SpanKind, Status, TracerProvider};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracer, SdkTracerProvider, SpanData};
     use serde_json::Value;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -225,7 +244,7 @@ mod tests {
         },
     };
     use tower::ServiceExt;
-    use tracing::{Level, Subscriber, subscriber::DefaultGuard};
+    use tracing::{Instrument, Level, Subscriber, subscriber::DefaultGuard};
     use uuid::{Uuid, Variant, Version};
 
     use super::{
@@ -265,8 +284,16 @@ mod tests {
 
     impl Buffer {
         fn subscriber(&self, level: Level) -> impl Subscriber + Send + Sync + use<> {
+            self.subscriber_with_tracer(level, None)
+        }
+
+        fn subscriber_with_tracer(
+            &self,
+            level: Level,
+            tracer: Option<SdkTracer>,
+        ) -> impl Subscriber + Send + Sync + use<> {
             let writer = self.clone();
-            logging::subscriber(level, move || writer.clone())
+            logging::subscriber(level, move || writer.clone(), tracer)
         }
     }
 
@@ -287,6 +314,18 @@ mod tests {
             Self { buffer, _guard }
         }
 
+        /// Also collects this thread's spans, as the program does when telemetry is on.
+        fn capture_with_spans(level: Level) -> (Self, Spans) {
+            let exporter = InMemorySpanExporter::default();
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(exporter.clone())
+                .build();
+            let buffer = Buffer::default();
+            let subscriber = buffer.subscriber_with_tracer(level, Some(provider.tracer("test")));
+            let _guard = tracing::subscriber::set_default(subscriber);
+            (Self { buffer, _guard }, Spans(exporter))
+        }
+
         /// Returns the lines written since the last call.
         fn take(&self) -> Vec<Value> {
             log_lines(&std::mem::take(&mut *self.buffer.0.lock().unwrap()))
@@ -297,6 +336,42 @@ mod tests {
             assert_eq!(lines.len(), 1, "{lines:?}");
             lines.remove(0)
         }
+    }
+
+    /// The spans that would be exported.
+    struct Spans(InMemorySpanExporter);
+
+    impl Spans {
+        /// Returns the spans that ended since the last call, in that order.
+        fn take(&self) -> Vec<SpanData> {
+            let spans = self.0.get_finished_spans().unwrap();
+            self.0.reset();
+            spans
+        }
+
+        fn take_one(&self) -> SpanData {
+            let mut spans = self.take();
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            spans.remove(0)
+        }
+    }
+
+    /// The span's attributes as text, sorted by name.
+    fn attributes(span: &SpanData) -> Vec<(String, String)> {
+        let mut attributes: Vec<_> = span
+            .attributes
+            .iter()
+            .map(|attribute| (attribute.key.to_string(), attribute.value.to_string()))
+            .collect();
+        attributes.sort_unstable();
+        attributes
+    }
+
+    fn attribute(span: &SpanData, name: &str) -> Option<String> {
+        let mut attributes = attributes(span).into_iter();
+        attributes
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
     }
 
     thread_local! {
@@ -403,6 +478,40 @@ mod tests {
                     get(|| async {
                         let nested = tracing::error_span!("nested", request_id = "nested");
                         nested.in_scope(|| tracing::error!(name = "handler", "working"));
+                    }),
+                )
+                .route(
+                    "/spans/{id}",
+                    get(|| async {
+                        let outer = tracing::info_span!("load order", order = 42);
+                        async {
+                            tracing::error!(error = "event-marker", "event-marker");
+                            tokio::task::yield_now().await;
+                            tracing::debug_span!("debug-marker").in_scope(|| {});
+                            tracing::error_span!("query").in_scope(|| {});
+                        }
+                        .instrument(outer)
+                        .await;
+                    }),
+                )
+                .route(
+                    "/spawn-in-span",
+                    get(|| async {
+                        async {
+                            let task = async { tracing::error!("task log") };
+                            tokio::spawn(task.instrument(tracing::Span::current()))
+                                .await
+                                .unwrap();
+                        }
+                        .instrument(tracing::info_span!("work"))
+                        .await;
+                    }),
+                )
+                .route(
+                    "/spawn",
+                    get(|| async {
+                        let task = std::future::pending::<()>();
+                        tokio::spawn(task.instrument(tracing::Span::current()));
                     }),
                 )
                 .route(
@@ -911,6 +1020,228 @@ mod tests {
                     line["correlation_id"],
                     header(&response, "x-correlation-id")
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_has_one_server_span_with_the_standard_attributes() {
+        let (logs, spans) = Logs::capture_with_spans(Level::ERROR);
+
+        let mut request = request("GET", "/spans/42?token=query-marker");
+        request
+            .headers_mut()
+            .insert("x-correlation-id", HeaderValue::from_static("checkout-42"));
+        let response = send(router_with_test_routes(), request).await;
+
+        let span = spans.take().pop().unwrap();
+        assert_eq!(span.name, "GET /spans/{id}");
+        assert_eq!(span.span_kind, SpanKind::Server);
+        assert_eq!(span.parent_span_id, SpanId::INVALID);
+        assert_eq!(span.status, Status::Unset);
+        assert_eq!(
+            attributes(&span),
+            [
+                ("correlation_id", "checkout-42"),
+                ("http.request.method", "GET"),
+                ("http.response.status_code", "200"),
+                ("http.route", "/spans/{id}"),
+                ("network.protocol.version", "1.1"),
+                ("request_id", header(&response, "x-request-id")),
+                ("url.path", "/spans/42"),
+                ("url.scheme", "http"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        );
+        // The span's own fields must not reach the log lines.
+        let line = logs.take_one();
+        assert_eq!(line["message"], "event-marker");
+        assert!(!line.to_string().contains("otel"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_span_has_a_route_only_if_one_matches_and_a_method_only_if_it_is_known() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+
+        for (method, path, name, recorded, route, original) in [
+            ("GET", "/unknown/42", "GET", "GET", None, None),
+            ("POST", "/", "POST /", "POST", Some("/"), None),
+            ("QUERY", "/", "QUERY /", "QUERY", Some("/"), None),
+            ("BREW", "/", "HTTP /", "_OTHER", Some("/"), Some("BREW")),
+            ("get", "/unknown", "HTTP", "_OTHER", None, Some("get")),
+        ] {
+            send(router(), request(method, path)).await;
+
+            let span = spans.take_one();
+            let value = |name| attribute(&span, name);
+            assert_eq!(span.name, name);
+            assert_eq!(value("http.request.method").unwrap(), recorded);
+            assert_eq!(value("http.route").as_deref(), route, "{method} {path}");
+            assert_eq!(value("http.request.method_original").as_deref(), original);
+            assert_eq!(value("url.path").unwrap(), path);
+        }
+    }
+
+    /// Many spans can wait for a collector that is down, so a client must not choose their size.
+    #[tokio::test]
+    async fn long_paths_and_methods_are_cut_off_in_a_span() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        // `é` has two bytes, and the slash makes the limit fall inside one.
+        let path = format!("/{}", "é".repeat(10_000));
+        let method = "X".repeat(100_000);
+
+        send(router(), request(&method, &path)).await;
+
+        let span = spans.take_one();
+        let recorded = attribute(&span, "url.path").unwrap();
+        assert_eq!(recorded, format!("/{}", "é".repeat(511)));
+        let original = attribute(&span, "http.request.method_original").unwrap();
+        assert_eq!(original, "X".repeat(1024));
+    }
+
+    #[tokio::test]
+    async fn only_server_errors_and_cancelled_requests_are_errors_in_a_trace() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let router = router_with_test_routes_and_limits(SHORT, LARGE, Stopping::default());
+
+        for (path, status, error) in [
+            ("/", 200, None),
+            ("/status/302", 302, None),
+            ("/unknown", 404, None),
+            ("/status/499", 499, None),
+            ("/status/500", 500, Some("500")),
+            ("/unexpected", 500, Some("500")),
+            ("/panic", 500, Some("500")),
+            // Takes too long.
+            ("/never", 503, Some("503")),
+            ("/status/600", 600, None),
+        ] {
+            send(router.clone(), request("GET", path)).await;
+
+            let span = spans.take_one();
+            assert_eq!(
+                attribute(&span, "http.response.status_code").unwrap(),
+                status.to_string()
+            );
+            assert_eq!(attribute(&span, "error.type").as_deref(), error, "{path}");
+            let expected = error.map_or(Status::Unset, |_| Status::error(""));
+            assert_eq!(span.status, expected, "{path}");
+            assert!(!format!("{span:?}").contains("secret"), "{span:?}");
+        }
+
+        // The server drops a request whose client has gone, or that a shutdown cuts off.
+        tokio::select! {
+            biased;
+            _ = send(router, request("GET", "/never")) => unreachable!(),
+            () = std::future::ready(()) => {}
+        }
+        let span = spans.take_one();
+        assert_eq!(span.name, "GET /never");
+        assert_eq!(attribute(&span, "http.response.status_code"), None);
+        assert_eq!(attribute(&span, "error.type").unwrap(), "cancelled");
+        assert_eq!(span.status, Status::error(""));
+    }
+
+    #[tokio::test]
+    async fn spans_of_a_handler_are_in_the_trace_of_its_request_without_log_events() {
+        for level in [Level::ERROR, Level::TRACE] {
+            let (logs, spans) = Logs::capture_with_spans(level);
+
+            send(router_with_test_routes(), request("GET", "/spans/42")).await;
+
+            let lines = logs.take();
+            assert!(lines.iter().any(|line| line["message"] == "event-marker"));
+            let spans = spans.take();
+            let names: Vec<_> = spans.iter().map(|span| &*span.name).collect();
+            assert_eq!(names, ["query", "load order", "GET /spans/{id}"], "{level}");
+            let [query, load, server] = &spans[..] else {
+                unreachable!()
+            };
+            assert_eq!(query.parent_span_id, load.span_context.span_id());
+            assert_eq!(load.parent_span_id, server.span_context.span_id());
+            for span in &spans {
+                assert_eq!(span.span_context.trace_id(), server.span_context.trace_id());
+                // Only log events have the marker.
+                assert_eq!(span.events.len(), 0);
+                assert_eq!(span.status, Status::Unset);
+                assert!(!format!("{span:?}").contains("marker"), "{span:?}");
+            }
+            // Nothing is added to what the handler wrote.
+            assert_eq!(attributes(load), [("order".to_owned(), "42".to_owned())]);
+            assert_eq!(attributes(query), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_starts_a_trace_of_its_own() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+
+        for _ in 0..2 {
+            send(router(), request("GET", "/")).await;
+        }
+
+        let spans = spans.take();
+        assert_eq!(spans.len(), 2);
+        assert_ne!(
+            spans[0].span_context.trace_id(),
+            spans[1].span_context.trace_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_span_ends_with_its_response_although_a_task_still_holds_it() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+
+        send(router_with_test_routes(), request("GET", "/spawn")).await;
+
+        assert_eq!(spans.take_one().name, "GET /spawn");
+    }
+
+    #[tokio::test]
+    async fn health_checks_have_no_span_and_neither_does_what_they_call() {
+        let (logs, spans) = Logs::capture_with_spans(Level::TRACE);
+        let check =
+            || async { tracing::error_span!("check").in_scope(|| tracing::info!("checked")) };
+        let checks = Router::new()
+            .route("/livez", get(check))
+            .route("/readyz", get(check));
+        let checks = with_middleware(LONG, LARGE, Stopping::default(), checks);
+
+        for router in [router(), stopping_router(LONG), checks] {
+            for path in ["/livez", "/readyz"] {
+                for method in ["GET", "HEAD", "POST"] {
+                    send(router.clone(), request(method, path)).await;
+                }
+            }
+        }
+
+        assert!(spans.take().is_empty());
+        assert!(logs.take().iter().any(|line| line["message"] == "checked"));
+    }
+
+    /// Its span is less severe than some levels, but the task has no other link to the request.
+    #[tokio::test]
+    async fn a_line_from_a_task_that_continues_a_span_has_both_ids() {
+        for level in [Level::ERROR, Level::INFO, Level::TRACE] {
+            let without_telemetry = Logs::capture(level);
+            check(&without_telemetry).await;
+            drop(without_telemetry);
+
+            let (with_telemetry, _spans) = Logs::capture_with_spans(level);
+            check(&with_telemetry).await;
+        }
+
+        async fn check(logs: &Logs) {
+            let response = send(router_with_test_routes(), request("GET", "/spawn-in-span")).await;
+
+            let lines = logs.take();
+            let line = lines.iter().find(|line| line["message"] == "task log");
+            let line = line.expect("the task should log");
+            for (name, field) in [
+                ("x-request-id", "request_id"),
+                ("x-correlation-id", "correlation_id"),
+            ] {
+                assert_eq!(line[field], header(&response, name), "{line}");
             }
         }
     }
@@ -1477,6 +1808,7 @@ mod tests {
                     times,
                     // Unused, because `logs` gets the lines directly.
                     BackgroundWriter::start(io::sink()),
+                    async |_| {},
                     async || match received.recv().await {
                         Some(signal) => signal,
                         None => std::future::pending().await,
