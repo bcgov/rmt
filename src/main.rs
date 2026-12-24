@@ -2833,10 +2833,12 @@ mod tests {
         with_middleware(LONG, LARGE, Stopping::default(), None, routes)
     }
 
-    /// Routes that call an upstream with GET, behind the real middleware. `/any` returns its
-    /// response whatever the status, and `/success` only if the status is a success.
+    /// Routes that call an upstream, behind the real middleware. `/any` returns its response
+    /// whatever the status, and `/success` only if the status is a success. Both use GET, and
+    /// `/connect` uses CONNECT.
     fn router_calling(client: Client, url: &str) -> Router {
         let url = url.to_owned();
+        let (connecting, connect_url) = (client.clone(), url.clone());
         let call = async move |any: bool| {
             let response = client.get(&url).send().await?;
             let response = if any {
@@ -2847,8 +2849,13 @@ mod tests {
             Ok::<_, Error>((response.status, response.headers, response.body))
         };
         let any = call.clone();
+        let connect = async move || {
+            let request = connecting.request(Method::CONNECT, &connect_url);
+            Ok::<_, Error>(request.send().await?.status)
+        };
         router_with(
             Router::new()
+                .route("/connect", get(connect))
                 .route("/any", get(async move || any(true).await))
                 .route("/success", get(async move || call(false).await)),
         )
@@ -2934,7 +2941,7 @@ mod tests {
 
     /// Calls `url` from a handler, and checks that the client gets only the standard error, and
     /// that the request line has `cause`. No line of any level may have what the tests call
-    /// secret.
+    /// secret. Returns the whole error in the request line.
     async fn assert_call_fails(
         limits: Limits,
         path: &str,
@@ -2942,7 +2949,7 @@ mod tests {
         status: u16,
         title: &str,
         cause: &str,
-    ) {
+    ) -> String {
         let logs = Logs::capture(Level::TRACE);
         let sending = send(
             router_calling(Client::new(limits), url),
@@ -2954,6 +2961,9 @@ mod tests {
             .expect("the call should end");
 
         let lines = logs.take();
+        for line in &lines {
+            assert!(!line.to_string().contains("secret"), "{line}");
+        }
         let line = lines
             .iter()
             .find(|line| line["message"] == "request")
@@ -2962,19 +2972,17 @@ mod tests {
         assert_eq!(line["status"], status, "{line}");
         assert_eq!(line["level"], "ERROR", "{line}");
         assert!(error.contains(cause), "{cause:?} is not in {line}");
-        for line in &lines {
-            assert!(!line.to_string().contains("secret"), "{line}");
-        }
         let body = error_body(response, status, title).await;
         assert_eq!(field_names(&body), ["request_id", "status", "title"]);
+        error.to_owned()
     }
 
     async fn assert_times_out(limits: Limits, url: &str, cause: &str) {
         assert_call_fails(limits, "/any", url, 504, "Gateway Timeout", cause).await;
     }
 
-    async fn assert_bad_gateway(limits: Limits, path: &str, url: &str, cause: &str) {
-        assert_call_fails(limits, path, url, 502, "Bad Gateway", cause).await;
+    async fn assert_bad_gateway(limits: Limits, path: &str, url: &str, cause: &str) -> String {
+        assert_call_fails(limits, path, url, 502, "Bad Gateway", cause).await
     }
 
     #[test]
@@ -3049,9 +3057,9 @@ mod tests {
         ] {
             // None of the parts called secret may be logged.
             let url = format!("http://secret-user:secret-pass@{address}/secret-path?key=secret");
-            let host = format!("call to {address} failed: ");
-            assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, &host).await;
-            assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, cause).await;
+            let error = assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, cause).await;
+            let start = format!("call to {address} failed: ");
+            assert!(error.starts_with(&start), "{error}");
         }
     }
 
@@ -3062,15 +3070,43 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let router = router_calling(Client::new(UNREACHED_LIMITS), &url);
 
-        let calling = tokio::spawn(send(router, request("GET", "/any")));
-        let (mut connection, _) = listener.accept().await.unwrap();
-        assert_ne!(connection.read(&mut [0; 4096]).await.unwrap(), 0);
-        connection.set_zero_linger().unwrap();
-        drop(connection);
+        let exchange = async {
+            let calling = tokio::spawn(send(router, request("GET", "/any")));
+            let (mut connection, _) = listener.accept().await.unwrap();
+            assert_ne!(connection.read(&mut [0; 4096]).await.unwrap(), 0);
+            connection.set_zero_linger().unwrap();
+            drop(connection);
 
-        let second = tokio::time::timeout(SHORT, listener.accept()).await;
-        assert!(second.is_err(), "the client connected again");
-        assert_eq!(calling.await.unwrap().status(), 502);
+            let second = tokio::time::timeout(SHORT, listener.accept()).await;
+            assert!(second.is_err(), "the client connected again");
+            assert_eq!(calling.await.unwrap().status(), 502);
+        };
+        // Fails instead of hanging if the client never connects.
+        tokio::time::timeout(Duration::from_secs(5), exchange)
+            .await
+            .expect("the call should end");
+    }
+
+    /// The library would log the path and query string of such a request.
+    #[tokio::test]
+    async fn a_connect_request_is_a_502_and_its_url_is_not_logged() {
+        let address = raw_upstream("", Then::Close).await;
+        let url = format!("http://{address}/secret-path?key=secret");
+
+        let cause = format!("call to {address} failed: CONNECT is not supported");
+        assert_bad_gateway(UNREACHED_LIMITS, "/connect", &url, &cause).await;
+    }
+
+    /// The library would leave such credentials in the URL, which it logs, and not send them.
+    #[tokio::test]
+    async fn credentials_that_are_not_utf_8_are_a_502_and_are_not_logged() {
+        let address = raw_upstream("", Then::Close).await;
+
+        for credentials in ["secret%FF", "secret%FF:secret", ":secret%FF"] {
+            let url = format!("http://{credentials}@{address}/");
+            let cause = "the credentials in the URL are not valid UTF-8";
+            assert_bad_gateway(UNREACHED_LIMITS, "/any", &url, cause).await;
+        }
     }
 
     #[tokio::test]

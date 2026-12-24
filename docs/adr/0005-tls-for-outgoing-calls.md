@@ -16,4 +16,4 @@ ADR 0004 also avoided TLS because it brings in a crate that compiles C, which co
 - Building the service needs a C compiler and not only a linker.
 - `deny.toml` allows two more licences: ISC, and CDLA-Permissive-2.0 for a list of root certificates.
 - Telemetry stays `http://` only. The other reasons in ADR 0004 still hold.
-- `https://` has no automated tests yet. Add them before a service relies on it.
+- No automated test makes a successful `https://` call or checks that certificates are verified: only a TLS handshake that stalls is tested. Add these tests before a service relies on `https://`.

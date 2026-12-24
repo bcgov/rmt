@@ -557,12 +557,12 @@ async fn stock(client: &Client, base_url: &str) -> Result<Bytes, Error> {
 ```
 
 - `send` returns every HTTP status as a normal response, with its `status`, `headers` and whole `body`. `require_success` turns any status but a 2xx into an error.
-- `request` takes any method, and `header` and `body` add to a request.
+- `request` takes any method but `CONNECT`, and `header` and `body` add to a request.
 - Each call makes one [attempt](GLOSSARY.md): nothing is retried yet. The only exception is a reused connection that turns out to be closed before any of the request was sent. The library then opens a new one, which cannot be turned off.
 - Redirects are returned, not followed, so that credentials do not reach an unexpected host.
 - Proxy variables such as `HTTP_PROXY` have no effect.
 - Certificates are always verified, against those that the system trusts. The client has no way to turn this off.
-- **`https://` has no automated tests yet.** Nothing proves that a trusted certificate works, or that an untrusted one is rejected. Add these tests before a service relies on it.
+- **No automated test makes a successful `https://` call or checks that certificates are verified.** Nothing proves that a trusted certificate works, or that an untrusted one is rejected. Only a TLS handshake that stalls is tested. Add these tests before a service relies on `https://`.
 
 ### Limits of a call
 

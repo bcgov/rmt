@@ -101,6 +101,9 @@ impl Request {
         let request = request.map_err(|error| CallError::from_library("a call failed", error))?;
         let upstream = host_and_port(request.url());
         let failed = format!("call to {upstream} failed");
+        if let Some(cause) = unsafe_to_send(&request) {
+            return Err(CallError::Failed(format!("{failed}: {cause}")));
+        }
 
         let attempt = timeout(
             limits.attempt_timeout,
@@ -122,6 +125,19 @@ impl Request {
             upstream,
         })
     }
+}
+
+/// Why the libraries would log secret parts of this request's URL, if they would.
+fn unsafe_to_send(request: &reqwest::Request) -> Option<&'static str> {
+    if request.method() == Method::CONNECT {
+        // It has no use here, and its path and query string would be logged at `WARN`.
+        return Some("CONNECT is not supported");
+    }
+    // The library moves credentials to a header, but leaves those that it cannot decode. They
+    // would be logged at `TRACE`, and never sent.
+    let url = request.url();
+    let has_credentials = !url.username().is_empty() || url.password().is_some();
+    has_credentials.then_some("the credentials in the URL are not valid UTF-8")
 }
 
 async fn attempt(
