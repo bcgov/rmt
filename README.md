@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first six milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), and a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown). The seventh, Deployment, is in progress: the service can be built as a [container image](#container-image). Later milestones are listed in the [roadmap](#roadmap).
+The first seven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -128,11 +128,11 @@ To keep local settings between runs, copy the example and edit it:
 cp .env.example .env
 ```
 
-`make run` loads `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
+`make run` and [`make up`](#docker-compose) load `.env` if it exists, and its values override those set in the shell. The service itself never reads the file, and Git ignores it.
 
-Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops `make run` with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. Docker Compose does interpret those characters, so avoid them in values that both will read.
+Each line must be empty, a comment starting with `#`, or `NAME=value` with the name in upper case. Anything else stops the command with the line number, as plain text on stderr, because the error comes from the script rather than the service. Values are literal: quotes, spaces, `$` and a trailing `# note` are all part of the value, so invalid values reach the service's validation unchanged. With `make up`, Compose [checks `HTTP_PORT` first](#docker-compose).
 
-Add each new setting to `.env.example` with a value that is safe to publish.
+Add each new setting to `.env.example` with a value that is safe to publish, and to `environment` in `compose.yaml`. Otherwise it never reaches the container that `make up` starts.
 
 ## Health checks
 
@@ -224,7 +224,7 @@ Set a delay when a load balancer, reverse proxy or Kubernetes Service sends traf
 
 ### Choosing the shutdown timeout
 
-- **Keep the delay plus the timeout below the time that the platform allows.** Leave room for the 20 milliseconds of cleanup, and a margin for scheduling. After the time that it allows, the platform kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default timeout of 20 and a delay of a few seconds. Docker allows only 10: raise it with `docker stop --timeout` or `stop_grace_period` in Docker Compose, or lower the shutdown timeout.
+- **Keep the delay plus the timeout below the time that the platform allows.** Leave room for the 20 milliseconds of cleanup, and a margin for scheduling. After the time that it allows, the platform kills the process, with no log line. Kubernetes allows 30 seconds by default (`terminationGracePeriodSeconds`), which leaves room for the default timeout of 20 and a delay of a few seconds. Docker allows only 10: raise it with `docker stop --timeout`, or lower the shutdown timeout. The [Compose file](#docker-compose) allows 30.
 - **Keep it above `HTTP_REQUEST_TIMEOUT_MS`**, so that every handler can finish or time out. A longer request timeout is allowed, but a slow request can then be cut off. The request timeout does not cover sending the response body, so a long download can be cut off with any values.
 
 ## Request body limit
@@ -440,9 +440,37 @@ make docker-build PLATFORM=linux/arm64
 - No crate compiles C code today, so the build installs only a cross-linker and the target's C library. A crate that does compile C code may need more, such as the target's version of a system library.
 - Continuous integration builds the `arm64` image but never runs it. Run `make test-integration` on an `arm64` machine to test it.
 
+### Docker Compose
+
+`make up` builds the image and starts it in the background, with the same settings as `make run`. `make down` stops and removes it. Both work without a `.env`.
+
+```sh
+make up
+curl -i http://127.0.0.1:8080/
+make down
+```
+
+`make up` returns once the container is running, and fails if the service exits at once, such as with an invalid `LOG_LEVEL`. To see why, read the service's log. The container is named after the Cargo package, in lower case:
+
+```sh
+docker logs rmt-service-1
+```
+
+Compose itself rejects some invalid values of `HTTP_PORT`. `make up` then prints the reason, and does not start or change a container.
+
+`compose.yaml` defines the container:
+
+- **Settings** come from the shell and [`.env`](#local-values), by the same rules as for `make run`. Each one is passed on only if it is set, so [add every new setting](#local-values) to the file. Anything else in `.env`, such as `DOCKER_HOST`, is checked but ignored.
+- **`HTTP_HOST`** is always `0.0.0.0` in the container, whatever `.env` says.
+- **`HTTP_PORT`** is the port both in the container and on your machine. It is published only on `127.0.0.1`, so your network cannot reach it.
+- **Security**: it has a read-only filesystem, no capabilities, no privilege escalation and no bind mounts.
+- **Stopping**: it has 30 seconds (`stop_grace_period`) before Docker kills it. Raise this if `HTTP_SHUTDOWN_DELAY_MS` plus `HTTP_SHUTDOWN_TIMEOUT_MS` comes close to it. See [choosing the shutdown timeout](#choosing-the-shutdown-timeout).
+
+Use the `make` commands rather than `docker compose` directly, which would read `.env` by its own rules.
+
 ### Integration tests
 
-`make test-integration` builds the image and tests the real container, through the `docker` command and a published port. The tests are in `tests/container.rs`, and cover only what packaging can break. They are marked `#[ignore]`, so `make test` and `make check` skip them and need no Docker. They use free ports and unique names, so they can run next to your own containers.
+`make test-integration` builds the image and tests the real container, on its own and through the [Compose file](#docker-compose), with the `docker` command and a published port. The tests are in `tests/container.rs`, and cover only what packaging can break. They are marked `#[ignore]`, so `make test` and `make check` skip them and need no Docker. They use free ports and unique names, so they can run next to your own containers, including the one from `make up`.
 
 ### Not included
 
@@ -488,7 +516,7 @@ Implement each milestone independently while preserving existing functionality.
   - Readiness and liveness endpoints
   - Graceful shutdown
 
-- [ ] **Deployment**
+- [x] **Deployment**
   - Container image for `amd64` and `arm64`
   - Docker Compose file to run the service locally
   - Integration tests
@@ -547,7 +575,7 @@ Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible
 
 - [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml` on first use.
 - A C linker and GNU Make.
-- Docker, only for the [container image](#container-image) and its tests.
+- Docker with the Compose plugin, only for the [container image](#container-image) and its tests.
 - [cargo-deny](https://embarkstudios.github.io/cargo-deny/), for `make check`:
 
   ```sh
@@ -573,7 +601,7 @@ To keep behaviour the same on every platform:
 
 ### Commands
 
-The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent. `make up`, `make down` and the `infra` commands are planned; the others are available now.
+The `Makefile` is the single entry point for developers and continuous integration. Target names should match GMT where the behaviour is equivalent. The `infra` commands are planned; the others are available now.
 
 | Command | Purpose | Milestone |
 |---|---|---|
@@ -583,7 +611,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make deny` | Scan dependencies for vulnerabilities, licences, banned crates, and sources | Quality gates |
 | `make check` | Run `lint`, `test`, and `deny` | Quality gates |
 | `make docker-build` | Build the [container image](#container-image) for this machine, or for [another architecture](#architectures) with `PLATFORM=linux/arm64` | Deployment |
-| `make up` / `make down` | Start or stop the containerized service | Deployment |
+| `make up` / `make down` | Start or stop the containerized service with [Docker Compose](#docker-compose) | Deployment |
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only | Observability |
 

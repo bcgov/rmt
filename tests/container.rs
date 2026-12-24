@@ -1,5 +1,5 @@
-//! The container image: what only packaging can break. Reached through the `docker` command, the
-//! published port, stdout and the exit code.
+//! The container image and the Compose file: what only packaging can break. Reached through the
+//! `docker` command, the published port, stdout and the exit code.
 
 // Not through `common`, whose other helpers would give unused code warnings here.
 #[path = "common/http.rs"]
@@ -8,8 +8,9 @@ mod http;
 mod log_lines;
 
 use std::{
-    env,
-    net::SocketAddr,
+    env, fs,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
     process::{Command, Output},
     thread,
     time::{Duration, Instant},
@@ -32,6 +33,28 @@ fn docker_text(arguments: &[&str]) -> String {
     text.trim().to_owned()
 }
 
+/// The image under test.
+fn image() -> String {
+    env::var("IMAGE").expect("IMAGE is not set: run make test-integration")
+}
+
+/// Unique, so that tests can run next to each other and to a developer's own containers.
+fn unique_name() -> String {
+    format!("{}-test-{}", env!("CARGO_PKG_NAME"), Uuid::now_v7()).to_lowercase()
+}
+
+fn wait_until_listening(container: &str) {
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        let logs = docker(&["logs", container]);
+        if String::from_utf8_lossy(&logs.stdout).contains(r#""message":"listening""#) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not listening: {logs:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A container of the image. Removed when dropped, so that a failing test does not leave it.
 struct Container {
     name: String,
@@ -40,10 +63,10 @@ struct Container {
 impl Container {
     /// Starts the image with a published port, and waits until the service listens.
     fn start(options: &[&str]) -> Self {
-        let image = env::var("IMAGE").expect("IMAGE is not set: run make test-integration");
+        let image = image();
         // Exists before the container does, because `docker run` can fail after creating it.
         let container = Self {
-            name: format!("{}-test-{}", env!("CARGO_PKG_NAME"), Uuid::now_v7()),
+            name: unique_name(),
         };
         // Docker chooses a free port on the host.
         let mut arguments = vec!["run", "--detach", "--name", &container.name];
@@ -51,20 +74,8 @@ impl Container {
         arguments.extend(options);
         arguments.push(&image);
         docker(&arguments);
-        container.wait_until_listening();
+        wait_until_listening(&container.name);
         container
-    }
-
-    fn wait_until_listening(&self) {
-        let deadline = Instant::now() + START_TIMEOUT;
-        loop {
-            let logs = docker(&["logs", &self.name]);
-            if String::from_utf8_lossy(&logs.stdout).contains(r#""message":"listening""#) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "not listening: {logs:?}");
-            thread::sleep(Duration::from_millis(50));
-        }
     }
 
     fn inspect(&self, format: &str) -> String {
@@ -84,6 +95,56 @@ impl Drop for Container {
         let _ = Command::new("docker")
             .args(["rm", "--force", "--volumes", &self.name])
             .output();
+    }
+}
+
+/// The Compose file, started as `make up` does but as a project of its own. Removed when dropped.
+struct Compose {
+    project: String,
+    env_file: PathBuf,
+}
+
+impl Compose {
+    /// Starts the Compose file with settings from an env file, and waits until the service listens.
+    fn start(settings: &str) -> Self {
+        let project = unique_name();
+        let env_file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{project}.env"));
+        fs::write(&env_file, settings).unwrap();
+        let compose = Self { project, env_file };
+        let output = compose.run(&["up", "--detach", "--wait"]);
+        assert!(output.status.success(), "{output:?}");
+        // Not by name, because Compose has more than one way to build it.
+        let output = compose.run(&["ps", "--quiet", "service"]);
+        assert!(output.status.success(), "{output:?}");
+        wait_until_listening(String::from_utf8(output.stdout).unwrap().trim());
+        compose
+    }
+
+    /// Uses the script that `make up` uses.
+    fn run(&self, arguments: &[&str]) -> Output {
+        let mut command = Command::new("sh");
+        // Settings in the developer's shell would reach the container too.
+        for (name, _) in env::vars_os() {
+            if name.to_string_lossy().starts_with("HTTP_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("scripts/compose.sh")
+            .arg(&self.env_file)
+            .arg(&self.project)
+            .args(arguments)
+            .env("IMAGE", image())
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Compose {
+    fn drop(&mut self) {
+        let _ = self.run(&["down", "--volumes"]);
+        let _ = fs::remove_file(&self.env_file);
     }
 }
 
@@ -131,4 +192,24 @@ fn docker_stop_shuts_the_service_down_gracefully() {
     let messages: Vec<_> = lines.iter().map(|line| &line["message"]).collect();
     assert_eq!(messages, ["listening", "shutting down", "stopped"]);
     assert_eq!(container.inspect("{{.State.ExitCode}}"), "0");
+}
+
+#[test]
+#[ignore = "needs the container image: run make test-integration"]
+fn the_compose_file_publishes_the_service_even_if_the_settings_name_a_local_host() {
+    // The same port is used on the host and in the container, so Docker cannot choose it.
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    // The last two are not settings of the service, so they must not reach Docker.
+    let _compose = Compose::start(&format!(
+        "HTTP_HOST=127.0.0.1\nHTTP_PORT={port}\nLOG_LEVEL=info\n\
+         DOCKER_CONFIG=/nonexistent\nDOCKER_HOST=unix:///nonexistent.sock\n"
+    ));
+
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    assert_greeting(&send(address, GET_ROOT).unwrap());
 }

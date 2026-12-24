@@ -16,9 +16,9 @@ unexport DOCKER_DEFAULT_PLATFORM
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
 IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
-.PHONY: run test lint deny check docker-build test-integration
+.PHONY: run test lint deny check docker-build up down test-integration
 
-# Values in .env override the shell's. Only this target reads the file.
+# Values in .env override the shell's. Only this target and `up` read the file.
 run:
 	sh scripts/with-env.sh .env cargo run --locked
 
@@ -48,6 +48,15 @@ docker-build:
 	esac
 	@mkdir -p $(dir $(IMAGE_ID_FILE))
 	docker build --pull $(if $(PLATFORM),--platform $(PLATFORM) )--tag $(IMAGE_TAG) --iidfile $(IMAGE_ID_FILE) .
+
+# --wait fails if the service exits at once.
+up: docker-build
+	IMAGE="$$(cat $(IMAGE_ID_FILE))" sh scripts/compose.sh .env $(IMAGE) up --detach --wait
+
+# Compose checks the whole file even here, so it needs an image and a valid port, but uses neither.
+# It does not read .env, so that an invalid line there cannot stop it.
+down:
+	IMAGE=unused HTTP_PORT=8080 sh scripts/compose.sh /dev/null $(IMAGE) down
 
 # Uses the ID, because another build on the same Docker could move the tag.
 test-integration: docker-build

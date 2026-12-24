@@ -1,0 +1,27 @@
+# Runs the container locally. Start it with `make up`, which sets IMAGE and loads .env: Compose
+# must not read that file itself, because it interprets quotes, $ and other characters.
+services:
+  service:
+    image: ${IMAGE:?run make up}
+    # Always built locally.
+    pull_policy: never
+    # Add each new setting here. A name without a value is passed on only if it is set.
+    environment:
+      # Whatever .env says, because another address may not be reachable from outside the container.
+      - HTTP_HOST=0.0.0.0
+      - HTTP_PORT
+      - HTTP_REQUEST_TIMEOUT_MS
+      - HTTP_REQUEST_BODY_LIMIT_BYTES
+      - HTTP_SHUTDOWN_DELAY_MS
+      - HTTP_SHUTDOWN_TIMEOUT_MS
+      - LOG_LEVEL
+    # Only on this machine. Keep the default in step with src/config.rs.
+    ports:
+      - "127.0.0.1:${HTTP_PORT-8080}:${HTTP_PORT-8080}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Longer than the shutdown delay plus the shutdown timeout.
+    stop_grace_period: 30s
