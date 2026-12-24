@@ -1,17 +1,25 @@
 //! Calls other services over HTTP. See "HTTP client" in `README.md`.
 
-use std::time::Duration;
+use std::{
+    io, iter,
+    time::{Duration, SystemTime},
+};
 
 use axum::body::Bytes;
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Method, StatusCode, Url,
-    header::{HeaderMap, HeaderName, HeaderValue},
+    header::{self, HeaderMap, HeaderName, HeaderValue},
     redirect, retry,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::error::{self, Error};
+
+/// The longest wait before the first retry. It doubles for each later one.
+const FIRST_WAIT_CAP: Duration = Duration::from_millis(100);
+/// The longest wait before any retry.
+const MAX_WAIT_CAP: Duration = Duration::from_secs(1);
 
 /// What a call to one upstream can use. To change one limit, take the rest from the default.
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +32,9 @@ pub struct Limits {
     pub call_timeout: Duration,
     /// The largest response body, in bytes.
     pub response_body: usize,
+    /// The most attempts that a call makes, including the first. 1 turns retries off. See
+    /// "Attempt" in `GLOSSARY.md`.
+    pub attempts: u32,
 }
 
 impl Default for Limits {
@@ -33,6 +44,7 @@ impl Default for Limits {
             attempt_timeout: Duration::from_secs(2),
             call_timeout: Duration::from_secs(7),
             response_body: 1024 * 1024,
+            attempts: 3,
         }
     }
 }
@@ -75,6 +87,7 @@ impl Client {
                 .map_or(true, |url| has_readable_credentials(&url)),
             http: self.http.request(method, url),
             limits: self.limits,
+            safe_to_repeat: false,
         }
     }
 }
@@ -86,6 +99,7 @@ pub struct Request {
     /// See [`has_readable_credentials`].
     readable_credentials: bool,
     limits: Limits,
+    safe_to_repeat: bool,
 }
 
 impl Request {
@@ -99,6 +113,14 @@ impl Request {
         self
     }
 
+    /// Lets a `POST`, `PATCH` or other method that is not repeated by default be retried. Only for
+    /// a request whose effect cannot happen twice, such as one with an idempotency key that the
+    /// upstream checks.
+    pub fn safe_to_repeat(mut self) -> Self {
+        self.safe_to_repeat = true;
+        self
+    }
+
     /// Makes the call, and reads the whole response. Any status is a success here: see
     /// [`Response::require_success`].
     pub async fn send(self) -> Result<Response, CallError> {
@@ -106,6 +128,7 @@ impl Request {
             http,
             readable_credentials,
             limits,
+            safe_to_repeat,
         } = self;
         let (client, request) = http.build_split();
         let request = request.map_err(|error| CallError::from_library("a call failed", error))?;
@@ -123,19 +146,31 @@ impl Request {
             )));
         }
 
-        let attempt = timeout(
-            limits.attempt_timeout,
-            attempt(&client, request, limits.response_body, &failed),
-        );
-        let (status, headers, body) = match timeout(limits.call_timeout, attempt).await {
-            Ok(Ok(result)) => result?,
-            Ok(Err(_)) => {
-                return Err(CallError::Timeout(format!(
-                    "{failed}: the attempt timed out"
-                )));
-            }
-            Err(_) => return Err(CallError::Timeout(format!("{failed}: the call timed out"))),
+        let repeatable = safe_to_repeat || is_repeatable(request.method());
+        let mut log = RetryLog {
+            upstream: &upstream,
+            attempts: 1,
+            outcome: None,
         };
+        let started = Instant::now();
+        let calling = attempts(
+            &client,
+            &request,
+            started,
+            limits,
+            repeatable,
+            &failed,
+            &mut log.attempts,
+        );
+        let result = timeout(limits.call_timeout, calling)
+            .await
+            .unwrap_or_else(|_| Err(Failure::timed_out(&failed, "the call")));
+        log.outcome = Some(match &result {
+            Ok((status, ..)) => Ok(*status),
+            Err(failure) => Err(failure.error.cause().to_owned()),
+        });
+        drop(log);
+        let (status, headers, body) = result.map_err(|failure| failure.error)?;
         Ok(Response {
             status,
             headers,
@@ -153,20 +188,242 @@ fn has_readable_credentials(url: &Url) -> bool {
         .all(|part| percent_decode_str(part).decode_utf8().is_ok())
 }
 
+/// The longest wait before a retry. `retry` is 1 for the first.
+fn wait_cap(retry: u32) -> Duration {
+    FIRST_WAIT_CAP
+        .saturating_mul(2_u32.saturating_pow(retry - 1))
+        .min(MAX_WAIT_CAP)
+}
+
+/// Random, so that the clients of a struggling upstream do not all retry at once.
+fn random_wait(retry: u32) -> Duration {
+    rand::random_range(Duration::ZERO..=wait_cap(retry))
+}
+
+/// How long an upstream asks to be left alone.
+#[derive(Clone, Copy)]
+enum RetryAfter {
+    Delay(Duration),
+    /// Kept as it is until the wait starts, because the body can take a while to arrive.
+    Date(SystemTime),
+}
+
+impl RetryAfter {
+    /// Nothing if the upstream does not ask, or not in a valid way. Two values are not valid,
+    /// because nothing says which of them it means.
+    fn of(headers: &HeaderMap) -> Option<Self> {
+        let mut values = headers.get_all(header::RETRY_AFTER).iter();
+        let value = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            // Only a number that is too large fails to parse.
+            let seconds = value.parse().unwrap_or(u64::MAX);
+            return Some(Self::Delay(Duration::from_secs(seconds)));
+        }
+        httpdate::parse_http_date(value).ok().map(Self::Date)
+    }
+
+    /// How long to wait from now.
+    fn wait(self) -> Duration {
+        match self {
+            Self::Delay(delay) => delay,
+            // Zero for a date in the past.
+            Self::Date(date) => date.duration_since(SystemTime::now()).unwrap_or_default(),
+        }
+    }
+}
+
+/// Why an attempt or a call got no response.
+struct Failure {
+    error: CallError,
+    /// Whether another attempt may get a response.
+    transient: bool,
+}
+
+impl Failure {
+    /// `what` is the part of the call whose time limit expired.
+    fn timed_out(failed: &str, what: &str) -> Self {
+        Self {
+            error: CallError::Timeout(format!("{failed}: {what} timed out")),
+            transient: true,
+        }
+    }
+}
+
+/// Whether sending a request twice has the same effect as sending it once. `TRACE` does too, but
+/// it has no use here.
+fn is_repeatable(method: &Method) -> bool {
+    [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::PUT,
+        Method::DELETE,
+    ]
+    .contains(method)
+}
+
+/// Whether another attempt may succeed. A request that cannot be built, a certificate that is not
+/// trusted and a response that is not HTTP would fail in the same way again. Anything else is taken
+/// to be a connection that failed or was lost.
+fn is_transient_error(error: &reqwest::Error) -> bool {
+    !error.is_builder()
+        && !causes(error).any(|cause| {
+            cause
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_parse)
+                || cause
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(is_broken_framing)
+                || matches!(
+                    cause.downcast_ref::<rustls::Error>(),
+                    Some(
+                        rustls::Error::InvalidCertificate(_)
+                            | rustls::Error::NoCertificatesPresented
+                            | rustls::Error::InvalidCertRevocationList(_)
+                    )
+                )
+        })
+}
+
+/// Whether the library could not make sense of the framing of a body, which it reports as an I/O
+/// error. TLS reports its own errors in the same way, and those are not about framing.
+fn is_broken_framing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+    ) && !error
+        .get_ref()
+        .is_some_and(|wrapped| wrapped.is::<rustls::Error>())
+}
+
+/// An error and everything that caused it, including what an I/O error wraps, which its `source`
+/// leaves out.
+fn causes<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    iter::successors(Some(error), |cause| {
+        match cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            Some(wrapped) => Some(wrapped),
+            None => cause.source(),
+        }
+    })
+}
+
+/// Whether another attempt may get a different status.
+fn is_transient_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Makes the attempts of a call, and returns how the last one ended. `made` counts them, also if
+/// the caller drops this future.
+async fn attempts(
+    client: &reqwest::Client,
+    request: &reqwest::Request,
+    started: Instant,
+    limits: Limits,
+    repeatable: bool,
+    failed: &str,
+    made: &mut u32,
+) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
+    loop {
+        let request = request
+            .try_clone()
+            .expect("a body of bytes can be sent again");
+        // Kept apart from the result, because the body that follows the header can be lost.
+        let mut asked_for: Option<RetryAfter> = None;
+        let attempt = attempt(
+            client,
+            request,
+            limits.response_body,
+            failed,
+            &mut asked_for,
+        );
+        let result = timeout(limits.attempt_timeout, attempt)
+            .await
+            .unwrap_or_else(|_| Err(Failure::timed_out(failed, "the attempt")));
+        let transient = match &result {
+            Ok((status, ..)) => is_transient_status(*status),
+            Err(failure) => failure.transient,
+        };
+        if !transient || !repeatable || *made >= limits.attempts {
+            return result;
+        }
+        let asked_for = asked_for.map_or(Duration::ZERO, RetryAfter::wait);
+        let wait = random_wait(*made).max(asked_for);
+        // An attempt that the wait leaves no time for would only replace this result.
+        if wait >= limits.call_timeout.saturating_sub(started.elapsed()) {
+            return result;
+        }
+        sleep(wait).await;
+        // A busy service can wake up long after the wait should have ended.
+        if started.elapsed() >= limits.call_timeout {
+            return result;
+        }
+        *made += 1;
+    }
+}
+
+/// Logs how a call that needed a retry ended. It does so when dropped, so that a call that is
+/// cancelled, such as by the request timeout, is logged too.
+struct RetryLog<'a> {
+    upstream: &'a str,
+    attempts: u32,
+    /// The status of the last response or the cause of the failure. Nothing until the call ends.
+    outcome: Option<Result<StatusCode, String>>,
+}
+
+impl Drop for RetryLog<'_> {
+    fn drop(&mut self) {
+        if self.attempts == 1 {
+            return;
+        }
+        let (status, error) = match &self.outcome {
+            Some(Ok(status)) => (Some(status.as_u16()), None),
+            Some(Err(cause)) => (None, Some(cause.as_str())),
+            None => (None, Some("the call was cancelled")),
+        };
+        tracing::warn!(
+            upstream = self.upstream,
+            attempts = self.attempts,
+            status,
+            error,
+            "upstream call retried"
+        );
+    }
+}
+
 async fn attempt(
     client: &reqwest::Client,
     request: reqwest::Request,
     body_limit: usize,
     failed: &str,
-) -> Result<(StatusCode, HeaderMap, Bytes), CallError> {
-    let library_error = |error| CallError::from_library(failed, error);
-    let too_large = || {
-        CallError::Failed(format!(
+    asked_for: &mut Option<RetryAfter>,
+) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
+    let library_error = |error: reqwest::Error| Failure {
+        transient: is_transient_error(&error),
+        error: CallError::from_library(failed, error),
+    };
+    let too_large = || Failure {
+        error: CallError::Failed(format!(
             "{failed}: the response body is over the limit of {body_limit} bytes"
-        ))
+        )),
+        transient: false,
     };
 
     let mut response = client.execute(request).await.map_err(library_error)?;
+    *asked_for = RetryAfter::of(response.headers());
     // The length of the body that follows, so 0 for HEAD, whatever its header says.
     if response
         .content_length()
@@ -230,6 +487,12 @@ pub enum CallError {
 }
 
 impl CallError {
+    fn cause(&self) -> &str {
+        match self {
+            Self::Timeout(cause) | Self::Failed(cause) => cause,
+        }
+    }
+
     fn from_library(failed: &str, error: reqwest::Error) -> Self {
         let is_timeout = error.is_timeout();
         // The URL can have a secret in its path or query string.
@@ -248,6 +511,40 @@ impl From<CallError> for Error {
         match error {
             CallError::Timeout(cause) => Self::UpstreamTimeout { cause },
             CallError::Failed(cause) => Self::UpstreamFailed { cause },
+        }
+    }
+}
+
+/// The waits are random, so these test the calculation directly. Calls are tested in `main.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_of_a_wait_doubles_from_100_ms_up_to_1_second() {
+        for (retry, millis) in [
+            (1, 100),
+            (2, 200),
+            (3, 400),
+            (4, 800),
+            (5, 1000),
+            (6, 1000),
+            (u32::MAX, 1000),
+        ] {
+            assert_eq!(wait_cap(retry), Duration::from_millis(millis), "{retry}");
+        }
+    }
+
+    #[test]
+    fn a_wait_is_random_from_zero_up_to_its_cap() {
+        for (retry, cap) in [(1, 100), (5, 1000)] {
+            let cap = Duration::from_millis(cap);
+            let waits: Vec<_> = (0..1000).map(|_| random_wait(retry)).collect();
+
+            assert!(waits.iter().all(|wait| *wait <= cap), "{retry}");
+            // Spread over the whole range. 1000 waits that miss a fifth of it are not random.
+            assert!(waits.iter().any(|wait| *wait < cap / 5), "{retry}");
+            assert!(waits.iter().any(|wait| *wait > cap * 4 / 5), "{retry}");
         }
     }
 }
