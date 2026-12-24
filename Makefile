@@ -53,10 +53,13 @@ docker-build:
 	@mkdir -p $(dir $(IMAGE_ID_FILE))
 	docker build --pull $(if $(PLATFORM),--platform $(PLATFORM) )--tag $(IMAGE_TAG) --iidfile $(IMAGE_ID_FILE) .
 
-# IMAGE is set after .env is loaded, so that the file cannot replace it.
+# These are set after .env is loaded, so that the file cannot replace the image, or choose another
+# Docker than `docker-build` and `down` use. Docker treats an empty value as absent.
 # --wait fails if the service exits at once.
 up: docker-build
-	sh scripts/with-env.sh .env env IMAGE="$$(cat $(IMAGE_ID_FILE))" $(COMPOSE) up --detach --wait
+	sh scripts/with-env.sh .env env IMAGE="$$(cat $(IMAGE_ID_FILE))" \
+		DOCKER_HOST="$$DOCKER_HOST" DOCKER_CONTEXT="$$DOCKER_CONTEXT" \
+		$(COMPOSE) up --detach --wait
 
 # Compose checks the whole file even here, so it needs an image and a valid port, but uses neither.
 down:

@@ -113,7 +113,10 @@ impl Compose {
         let compose = Self { project, env_file };
         let output = compose.run(&["up", "--detach", "--wait"]);
         assert!(output.status.success(), "{output:?}");
-        wait_until_listening(&format!("{}-service-1", compose.project));
+        // Not by name, because Compose has more than one way to build it.
+        let output = compose.run(&["ps", "--quiet", "service"]);
+        assert!(output.status.success(), "{output:?}");
+        wait_until_listening(String::from_utf8(output.stdout).unwrap().trim());
         compose
     }
 
