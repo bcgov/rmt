@@ -8,8 +8,9 @@ use std::{
 };
 
 use opentelemetry_proto::tonic::{
-    collector::trace::v1::ExportTraceServiceRequest,
+    collector::{metrics::v1::ExportMetricsServiceRequest, trace::v1::ExportTraceServiceRequest},
     common::v1::{KeyValue, any_value},
+    metrics::v1::{Metric, ResourceMetrics},
     trace::v1::{ResourceSpans, Span},
 };
 use prost::Message;
@@ -64,6 +65,27 @@ impl Collector {
                     .unwrap()
                     .resource_spans
             })
+            .collect()
+    }
+
+    /// Every metric export so far, each with the identity of the service that sent it.
+    pub fn resource_metrics(&self) -> Vec<ResourceMetrics> {
+        self.exports()
+            .iter()
+            .filter(|export| export.path.ends_with("/v1/metrics"))
+            .flat_map(|export| {
+                ExportMetricsServiceRequest::decode(&export.body[..])
+                    .unwrap()
+                    .resource_metrics
+            })
+            .collect()
+    }
+
+    pub fn metrics(&self) -> Vec<Metric> {
+        self.resource_metrics()
+            .into_iter()
+            .flat_map(|resource| resource.scope_metrics)
+            .flat_map(|scope| scope.metrics)
             .collect()
     }
 

@@ -33,7 +33,7 @@ use error::Error;
 use logging::BackgroundWriter;
 use server::Server;
 use shutdown::{ShutdownTimes, Signals, Stopping};
-use telemetry::Telemetry;
+use telemetry::{Metrics, Telemetry};
 
 /// How long a client can take to send a request's headers. Also closes idle connections, so a
 /// proxy's idle timeout should be shorter.
@@ -119,6 +119,7 @@ fn serve(
             config.request_timeout,
             config.request_body_limit,
             stopping.clone(),
+            telemetry.as_ref().map(Telemetry::metrics),
         ),
         HEADER_TIMEOUT,
     );
@@ -140,9 +141,20 @@ fn serve(
     ))
 }
 
-fn router(request_timeout: Duration, request_body_limit: usize, stopping: Stopping) -> Router {
+fn router(
+    request_timeout: Duration,
+    request_body_limit: usize,
+    stopping: Stopping,
+    metrics: Option<Metrics>,
+) -> Router {
     let routes = routes(stopping.clone());
-    with_middleware(request_timeout, request_body_limit, stopping, routes)
+    with_middleware(
+        request_timeout,
+        request_body_limit,
+        stopping,
+        metrics,
+        routes,
+    )
 }
 
 fn routes(stopping: Stopping) -> Router {
@@ -158,6 +170,7 @@ fn with_middleware(
     request_timeout: Duration,
     request_body_limit: usize,
     stopping: Stopping,
+    metrics: Option<Metrics>,
     routes: Router,
 ) -> Router {
     routes
@@ -169,7 +182,9 @@ fn with_middleware(
         .layer(middleware::from_fn(move |request, next| {
             limit_duration(request_timeout, request, next)
         }))
-        .layer(middleware::from_fn(request_log::log_request))
+        .layer(middleware::from_fn(move |request, next| {
+            request_log::log_request(metrics.clone(), request, next)
+        }))
         .layer(middleware::from_fn_with_state(
             stopping,
             close_connection_when_stopping,
@@ -232,7 +247,13 @@ mod tests {
     use futures_util::{StreamExt, stream};
     use hyper::body::{Frame, SizeHint};
     use opentelemetry::trace::{SpanId, SpanKind, Status, TracerProvider};
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracer, SdkTracerProvider, SpanData};
+    use opentelemetry_sdk::{
+        metrics::{
+            InMemoryMetricExporter, SdkMeterProvider,
+            data::{AggregatedMetrics, MetricData},
+        },
+        trace::{InMemorySpanExporter, SdkTracer, SdkTracerProvider, SpanData},
+    };
     use serde_json::Value;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -260,6 +281,7 @@ mod tests {
             StopSignal::{self, Interrupt, Terminate},
             Stopping, serve_until_stopped,
         },
+        telemetry::Metrics,
         with_middleware,
     };
 
@@ -374,6 +396,78 @@ mod tests {
             .map(|(_, value)| value)
     }
 
+    /// The measurements that would be exported.
+    struct Measured {
+        provider: SdkMeterProvider,
+        exporter: InMemoryMetricExporter,
+    }
+
+    /// One time series of the duration histogram.
+    #[derive(Debug)]
+    struct Series {
+        /// Sorted by name.
+        labels: Vec<(String, String)>,
+        requests: u64,
+        seconds: f64,
+    }
+
+    impl Measured {
+        fn start() -> Self {
+            let exporter = InMemoryMetricExporter::default();
+            let provider = SdkMeterProvider::builder()
+                .with_periodic_exporter(exporter.clone())
+                .build();
+            Self { provider, exporter }
+        }
+
+        /// The shipped and the test routes, measured here.
+        fn router(&self) -> Router {
+            let metrics = Some(Metrics::new(&self.provider));
+            test_routes_behind_middleware(SHORT, LARGE, Stopping::default(), metrics)
+        }
+
+        /// Every series so far, sorted by its labels.
+        fn series(&self) -> Vec<Series> {
+            self.provider.force_flush().unwrap();
+            let exports = self.exporter.get_finished_metrics().unwrap();
+            let Some(latest) = exports.last() else {
+                return Vec::new();
+            };
+            let mut series: Vec<_> = latest
+                .scope_metrics()
+                .flat_map(|scope| scope.metrics())
+                .flat_map(|metric| {
+                    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
+                    else {
+                        panic!("{metric:?}");
+                    };
+                    histogram.data_points()
+                })
+                .map(|point| {
+                    let mut labels: Vec<_> = point
+                        .attributes()
+                        .map(|label| (label.key.to_string(), label.value.to_string()))
+                        .collect();
+                    labels.sort_unstable();
+                    Series {
+                        labels,
+                        requests: point.count(),
+                        seconds: point.sum(),
+                    }
+                })
+                .collect();
+            series.sort_by(|a, b| a.labels.cmp(&b.labels));
+            series
+        }
+    }
+
+    fn labels(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
     thread_local! {
         static REPORT_PANICS: Cell<bool> = const { Cell::new(false) };
     }
@@ -425,10 +519,20 @@ mod tests {
         request_body_limit: usize,
         stopping: Stopping,
     ) -> Router {
+        test_routes_behind_middleware(request_timeout, request_body_limit, stopping, None)
+    }
+
+    fn test_routes_behind_middleware(
+        request_timeout: Duration,
+        request_body_limit: usize,
+        stopping: Stopping,
+        metrics: Option<Metrics>,
+    ) -> Router {
         with_middleware(
             request_timeout,
             request_body_limit,
             stopping.clone(),
+            metrics,
             routes(stopping)
                 .route(
                     "/status/{code}",
@@ -651,7 +755,7 @@ mod tests {
 
     /// The shipped routes, with limits that no test reaches.
     fn router() -> Router {
-        super::router(LONG, LARGE, Stopping::default())
+        super::router(LONG, LARGE, Stopping::default(), None)
     }
 
     fn router_with_test_routes() -> Router {
@@ -1205,7 +1309,7 @@ mod tests {
         let checks = Router::new()
             .route("/livez", get(check))
             .route("/readyz", get(check));
-        let checks = with_middleware(LONG, LARGE, Stopping::default(), checks);
+        let checks = with_middleware(LONG, LARGE, Stopping::default(), None, checks);
 
         for router in [router(), stopping_router(LONG), checks] {
             for path in ["/livez", "/readyz"] {
@@ -1244,6 +1348,111 @@ mod tests {
                 assert_eq!(line[field], header(&response, name), "{line}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn client_errors_server_errors_and_cancelled_requests_are_measured_apart() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (path, status, error) in [
+            ("/status/404", "404", None),
+            ("/status/500", "500", Some("500")),
+            // Takes too long.
+            ("/never", "503", Some("503")),
+        ] {
+            let measured = Measured::start();
+
+            send(measured.router(), request("GET", path)).await;
+
+            let route = path.replace("404", "{code}").replace("500", "{code}");
+            let mut expected = vec![
+                ("http.request.method", "GET"),
+                ("http.response.status_code", status),
+                ("http.route", &route),
+                ("url.scheme", "http"),
+            ];
+            expected.extend(error.map(|error| ("error.type", error)));
+            expected.sort_unstable();
+            let [series] = &measured.series()[..] else {
+                panic!("{path}");
+            };
+            assert_eq!(series.labels, labels(&expected), "{path}");
+        }
+
+        // The server drops a request whose client has gone, or that a shutdown cuts off.
+        let measured = Measured::start();
+        tokio::select! {
+            biased;
+            _ = send(measured.router(), request("GET", "/never")) => unreachable!(),
+            () = std::future::ready(()) => {}
+        }
+        let [series] = &measured.series()[..] else {
+            panic!("the cancelled request should be measured");
+        };
+        assert_eq!(
+            series.labels,
+            labels(&[
+                ("error.type", "cancelled"),
+                ("http.request.method", "GET"),
+                ("http.route", "/never"),
+                ("url.scheme", "http"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_paths_and_methods_do_not_add_time_series() {
+        let _logs = Logs::capture(Level::INFO);
+        let measured = Measured::start();
+
+        for (method, path) in [
+            ("BREW", "/unknown/1?token=secret"),
+            ("WHEN", "/unknown/2"),
+            ("BREW", "/unknown/3"),
+        ] {
+            send(measured.router(), request(method, path)).await;
+        }
+
+        let [series] = &measured.series()[..] else {
+            panic!("{:?}", measured.series());
+        };
+        assert_eq!(series.requests, 3);
+        assert_eq!(
+            series.labels,
+            labels(&[
+                ("http.request.method", "_OTHER"),
+                ("http.response.status_code", "404"),
+                ("url.scheme", "http"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn health_checks_are_not_measured() {
+        let _logs = Logs::capture(Level::INFO);
+        let measured = Measured::start();
+
+        for path in ["/livez", "/readyz"] {
+            for method in ["GET", "HEAD", "POST"] {
+                send(measured.router(), request(method, path)).await;
+            }
+        }
+
+        let series = measured.series();
+        assert!(series.is_empty(), "{series:?}");
+    }
+
+    #[tokio::test]
+    async fn a_measured_duration_is_in_seconds_and_covers_the_handler() {
+        let _logs = Logs::capture(Level::INFO);
+        let measured = Measured::start();
+
+        // Answered when the request timeout expires.
+        send(measured.router(), request("GET", "/never")).await;
+
+        let seconds = measured.series()[0].seconds;
+        assert!(seconds >= SHORT.as_secs_f64(), "{seconds}");
+        assert!(seconds < LONG.as_secs_f64(), "{seconds}");
     }
 
     #[tokio::test]
@@ -1704,6 +1913,7 @@ mod tests {
                 SHORT,
                 LIMIT,
                 Stopping::default(),
+                None,
                 Router::new().route("/", route),
             );
             let request = Request::post("/").body(undeclared(LIMIT + 1)).unwrap();
@@ -2210,7 +2420,7 @@ mod tests {
                 std::future::pending::<()>().await
             };
             let routes = Router::new().route("/never", get(wait));
-            let router = |stopping| with_middleware(LONG, LARGE, stopping, routes);
+            let router = |stopping| with_middleware(LONG, LARGE, stopping, None, routes);
             let running = Running::start(
                 &logs.buffer,
                 workers.handle().clone(),
@@ -2265,7 +2475,7 @@ mod tests {
                 std::thread::sleep(LONG);
             };
             let routes = Router::new().route("/block", get(block));
-            let router = |stopping| with_middleware(LONG, LARGE, stopping, routes);
+            let router = |stopping| with_middleware(LONG, LARGE, stopping, None, routes);
             let running = Running::start(
                 &logs.buffer,
                 workers.handle().clone(),

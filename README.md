@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first seven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The eighth, observability, is in progress: the service can already export [traces](#traces). Later milestones are listed in the [roadmap](#roadmap).
+The first seven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The eighth, observability, is in progress: the service can already export [traces](#traces) and [a metric](#metrics) of request durations. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -156,7 +156,7 @@ On success, both return 200 with content type `application/json` and this body:
 - There is no startup endpoint, because the port opens only when the service is ready.
 - Both use `HTTP_PORT`, because a separate port could answer while the main one is stuck. They reveal nothing sensitive, but a proxy can block the paths.
 - Successful calls are logged at `DEBUG`, so they do not fill the logs at the default `LOG_LEVEL`. See [request lines](#request-lines).
-- They have no [traces](#traces).
+- They have no [traces](#traces) and are not in the [metrics](#metrics).
 
 ## Timeouts
 
@@ -190,7 +190,7 @@ On `SIGTERM` or `SIGINT` (Ctrl-C) the service lets running requests finish befor
 1. It logs `shutting down`. For `HTTP_SHUTDOWN_DELAY_MS`, the [shutdown delay](GLOSSARY.md), it still accepts connections and serves requests, but `/readyz` returns 503, and every response has `Connection: close` and closes its connection. Only a response that switches protocols, such as to WebSockets, does not. The delay is 0 by default, which skips this step.
 2. It closes the port, so new connections are refused.
 3. Idle connections close at once. Running requests continue until their whole response has been sent, including the body.
-4. When they have all finished, it sends the [traces](#traces) that still wait, if telemetry is on, and exits. Sending takes at most 5 seconds, or what remains of the shutdown timeout if that is less. If the collector does not answer in time, those traces are lost, but the exit code does not change.
+4. When they have all finished, it sends the [traces](#traces) and [metrics](#metrics) that still wait, if telemetry is on, and exits. Sending both takes at most 5 seconds, or what remains of the shutdown timeout if that is less. If the collector does not answer in time, what was not sent is lost, but the exit code does not change.
 5. If `HTTP_SHUTDOWN_TIMEOUT_MS` expires first, 20 seconds by default, the process exits without waiting for the rest. The timeout starts when the port closes, and cannot be switched off.
 
 The longest shutdown is therefore the delay plus the timeout, and up to 20 milliseconds of cleanup if requests are cut off or stdout has stalled.
@@ -212,7 +212,7 @@ These are not waited for:
 - Tasks started with `tokio::spawn` or `spawn_blocking`. They stop wherever they are when the process exits.
 - Connections that a route has taken over, such as WebSockets.
 
-After an expired timeout or a second signal, traces that still wait are lost.
+After an expired timeout or a second signal, traces and metrics that still wait are lost.
 
 Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
 
@@ -351,14 +351,15 @@ Axum logs why an extractor rejected a request at `TRACE`, and that text can cont
 
 ## Telemetry
 
-The service can push [telemetry](GLOSSARY.md) to an [OpenTelemetry](https://opentelemetry.io) collector. So far this is traces; metrics are part of the same [milestone](#roadmap). Set the collector's address to turn it on:
+The service can push [telemetry](GLOSSARY.md) to an [OpenTelemetry](https://opentelemetry.io) collector. It sends [traces](#traces) and one [metric](#metrics). Set the collector's address to turn it on:
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make run
 ```
 
-- Traces go to `/v1/traces` below that address, over OTLP: HTTP with protobuf. [ADR 0004](docs/adr/0004-push-telemetry-over-otlp.md) explains the choice.
+- Traces go to `/v1/traces` below that address and metrics to `/v1/metrics`, over OTLP: HTTP with protobuf. [ADR 0004](docs/adr/0004-push-telemetry-over-otlp.md) explains the choice.
 - Spans are sent every 5 seconds, or sooner if 512 are waiting. At most 2048 wait: more are dropped.
+- Metrics are sent every 60 seconds. They are totals since the process started, so the next export makes up for a failed one.
 - A collector that is down or slow does not affect requests. At a shutdown, it can [delay the exit](#graceful-shutdown) by up to 5 seconds.
 - Exports ignore proxy variables such as `HTTP_PROXY`.
 - Other `OTEL_*` variables are unsupported and do not change what is exported.
@@ -406,6 +407,22 @@ let order = load_order(id).instrument(span).await?;
 - Every request starts a new trace. A `traceparent` header from the caller is ignored for now.
 - A span never has the query string, a header other than a valid correlation ID, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
 - A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace.
+
+### Metrics
+
+There is one metric, OpenTelemetry's standard histogram `http.server.request.duration`: how long requests take, in seconds. Its bucket boundaries are the recommended ones: 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5 and 10. Its count also gives the rates of requests and errors.
+
+| Label | Value |
+|---|---|
+| `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know |
+| `http.route` | The route's pattern. Absent if no route matches, so unknown paths add no time series. |
+| `http.response.status_code` | The status. Absent if the request was cancelled. |
+| `url.scheme` | Always `http` |
+| `error.type` | The same as in [traces](#traces): absent for a status below 500 |
+
+- Every request is measured, except [health checks](#health-checks).
+- A duration ends when the response is ready to send, like `duration_ms` in the [request line](#request-lines).
+- There are no other labels. The real path, the IDs and anything else that differs between requests would add a time series for each value.
 
 ### Not included in telemetry
 
