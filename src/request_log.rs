@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{self, Error},
+    headers::single_value,
     logging::{self, RequestIds},
     telemetry::{Metrics, RequestTelemetry},
 };
@@ -73,11 +74,7 @@ fn generate_id() -> String {
 
 /// The caller's correlation ID, if it sent exactly one and it is safe to log.
 fn accepted_correlation_id(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(X_CORRELATION_ID).iter();
-    let (Some(value), None) = (values.next(), values.next()) else {
-        return None;
-    };
-    let value = value.to_str().ok()?;
+    let value = single_value(headers, X_CORRELATION_ID)?.to_str().ok()?;
     let valid = (1..=128).contains(&value.len())
         && value
             .bytes()

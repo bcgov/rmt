@@ -44,6 +44,7 @@ use tracing_subscriber::{Layer, filter::filter_fn, registry::LookupSpan};
 use uuid::Uuid;
 
 use crate::{
+    headers::single_value,
     health,
     logging::{RequestIds, TraceIds},
 };
@@ -417,22 +418,19 @@ impl RequestTelemetry {
 /// The trace that the caller's `traceparent` and `tracestate` headers continue, as W3C Trace
 /// Context defines them. `None` starts a new trace. `baggage` is ignored.
 fn caller_context(headers: &HeaderMap) -> Option<Context> {
-    let mut parents = headers.get_all("traceparent").iter();
-    let (Some(parent), None) = (parents.next(), parents.next()) else {
+    let parent = single_value(headers, "traceparent")?.to_str().ok()?;
+    if !is_well_formed(parent) {
         return None;
-    };
-    let parent = parent
-        .to_str()
-        .ok()
-        .filter(|parent| is_well_formed(parent))?;
+    }
     let mut carrier = HashMap::from([("traceparent".to_owned(), parent.to_owned())]);
-    // Several `tracestate` headers are one list.
-    let state: Vec<_> = headers
+    // Several `tracestate` headers are one list. All or nothing, so that no part of it is lost
+    // unnoticed.
+    let state: Result<Vec<_>, _> = headers
         .get_all("tracestate")
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .map(HeaderValue::to_str)
         .collect();
-    let state = state.join(",");
+    let state = state.unwrap_or_default().join(",");
     // Kept with each waiting span, so bounded like the other text of a client.
     if state.len() <= TEXT_LIMIT {
         carrier.insert("tracestate".to_owned(), state);
@@ -442,15 +440,18 @@ fn caller_context(headers: &HeaderMap) -> Option<Context> {
     valid.then_some(context)
 }
 
-/// Whether the version, trace ID, parent ID and flags of a `traceparent` are hex digits of the
-/// right number. The library reads them as numbers, so it also takes shorter ones and a `+`.
+/// Whether the version, trace ID, parent ID and flags of a `traceparent` are lower-case hex
+/// digits of the right number, with nothing after them in version 00. The library does not check
+/// all of this: it reads shorter IDs, a `+`, an upper-case version and a trailing `-`.
 fn is_well_formed(traceparent: &str) -> bool {
     let mut parts = traceparent.split('-');
-    [2, 32, 16, 2].into_iter().all(|length| {
+    let fields = [2, 32, 16, 2].into_iter().all(|length| {
         parts.next().is_some_and(|part| {
-            part.len() == length && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+            part.len() == length && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
-    })
+    });
+    // Later versions may add fields.
+    fields && (!traceparent.starts_with("00-") || parts.next().is_none())
 }
 
 /// The method, if OpenTelemetry knows it. Others are only what a client made up.

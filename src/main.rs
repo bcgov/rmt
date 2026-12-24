@@ -1,6 +1,7 @@
 mod body_limit;
 mod config;
 mod error;
+mod headers;
 mod health;
 mod logging;
 mod request_log;
@@ -1491,6 +1492,8 @@ mod tests {
             &format!("00-{}-{PARENT_ID}-01", TRACE_ID.to_uppercase()),
             &format!("0-{TRACE_ID}-{PARENT_ID}-01"),
             &format!("ff-{TRACE_ID}-{PARENT_ID}-01"),
+            &format!("0A-{TRACE_ID}-{PARENT_ID}-01"),
+            &format!("00-{TRACE_ID}-{PARENT_ID}-01-"),
         ]
         .map(|value| vec![("traceparent", value.to_owned())]);
         let repeated = vec![("traceparent", valid.clone()), ("traceparent", valid)];
