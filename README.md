@@ -460,7 +460,7 @@ Compose itself rejects some invalid values of `HTTP_PORT`. `make up` then prints
 
 `compose.yaml` defines the container:
 
-- **Settings** come from the shell and [`.env`](#local-values), by the same rules as for `make run`. Each one is passed on only if it is set, so [add every new setting](#local-values) to the file.
+- **Settings** come from the shell and [`.env`](#local-values), by the same rules as for `make run`. Each one is passed on only if it is set, so [add every new setting](#local-values) to the file. Anything else in `.env`, such as `DOCKER_HOST`, is checked but ignored.
 - **`HTTP_HOST`** is always `0.0.0.0` in the container, whatever `.env` says.
 - **`HTTP_PORT`** is the port both in the container and on your machine. It is published only on `127.0.0.1`, so your network cannot reach it.
 - **Security**: it has a read-only filesystem, no capabilities, no privilege escalation and no bind mounts.

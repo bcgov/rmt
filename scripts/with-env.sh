@@ -1,14 +1,21 @@
 #!/bin/sh
-# Usage: with-env.sh FILE COMMAND [ARGUMENT...]
+# Usage: with-env.sh [--only NAMES] FILE COMMAND [ARGUMENT...]
 #
 # Runs COMMAND with the variables in FILE, if it exists, added to the environment.
 # Values are literal: the shell must not expand, trim or run them, so that the
 # service validates exactly what the file contains.
 #
+# With --only, variables that are not in NAMES, separated by spaces, are checked but not added.
+#
 # Names must be upper case, which keeps them apart from this script's variables.
 
 set -eu
 
+only=
+if [ "$1" = --only ]; then
+	only=" $2 "
+	shift 2
+fi
 file=$1
 shift
 
@@ -28,7 +35,9 @@ if [ -f "$file" ]; then
 				exit 1
 				;;
 		esac
-		export "$name=${line#*=}"
+		case $only in
+			'' | *" $name "*) export "$name=${line#*=}" ;;
+		esac
 	done <"$file"
 fi
 

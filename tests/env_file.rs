@@ -127,3 +127,26 @@ fn malformed_lines_stop_the_command_without_showing_content() {
         );
     }
 }
+
+#[test]
+fn only_the_named_variables_are_loaded_but_every_line_is_checked() {
+    let load = |test: &str, content: &str| {
+        Command::new("sh")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/with-env.sh"))
+            .args(["--only", "HTTP_PORT LOG_LEVEL"])
+            .arg(env_file(test, content))
+            .args(["sh", "-c", r#"printf %s "$HTTP_PORT,$DOCKER_HOST,$PORT""#])
+            .env("HTTP_PORT", "9000")
+            .env("DOCKER_HOST", "shell")
+            .env("PORT", "shell")
+            .output()
+            .unwrap()
+    };
+
+    // PORT is only part of a name in the list.
+    let output = load("only", "DOCKER_HOST=file\nPORT=file\nHTTP_PORT= $HOME\n");
+    assert_eq!(output.stdout, b" $HOME,shell,shell", "{output:?}");
+
+    let output = load("only-malformed", "docker_host=file\n");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}

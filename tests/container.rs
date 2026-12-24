@@ -120,7 +120,7 @@ impl Compose {
         compose
     }
 
-    /// Keep in step with `make up`.
+    /// Uses the script that `make up` uses.
     fn run(&self, arguments: &[&str]) -> Output {
         let mut command = Command::new("sh");
         // Settings in the developer's shell would reach the container too.
@@ -131,10 +131,9 @@ impl Compose {
         }
         command
             .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .arg("scripts/with-env.sh")
+            .arg("scripts/compose.sh")
             .arg(&self.env_file)
-            .args(["docker", "compose", "--env-file", "/dev/null"])
-            .args(["--file", "compose.yaml", "--project-name", &self.project])
+            .arg(&self.project)
             .args(arguments)
             .env("IMAGE", image())
             .output()
@@ -205,8 +204,10 @@ fn the_compose_file_publishes_the_service_even_if_the_settings_name_a_local_host
         .unwrap()
         .port();
 
+    // The last two are not settings of the service, so they must not reach Docker.
     let _compose = Compose::start(&format!(
-        "HTTP_HOST=127.0.0.1\nHTTP_PORT={port}\nLOG_LEVEL=info\n"
+        "HTTP_HOST=127.0.0.1\nHTTP_PORT={port}\nLOG_LEVEL=info\n\
+         DOCKER_CONFIG=/nonexistent\nDOCKER_HOST=unix:///nonexistent.sock\n"
     ));
 
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
