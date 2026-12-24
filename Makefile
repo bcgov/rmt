@@ -16,9 +16,13 @@ unexport DOCKER_DEFAULT_PLATFORM
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
 IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
-.PHONY: run test lint deny check docker-build test-integration
+# The options keep .env, which could name another file or project, from changing what `up` and `down`
+# act on. Compose itself reads /dev/null instead of .env. Keep in step with tests/container.rs.
+COMPOSE := docker compose --env-file /dev/null --file compose.yaml --project-name $(IMAGE)
 
-# Values in .env override the shell's. Only this target reads the file.
+.PHONY: run test lint deny check docker-build up down test-integration
+
+# Values in .env override the shell's. Only this target and `up` read the file.
 run:
 	sh scripts/with-env.sh .env cargo run --locked
 
@@ -48,6 +52,15 @@ docker-build:
 	esac
 	@mkdir -p $(dir $(IMAGE_ID_FILE))
 	docker build --pull $(if $(PLATFORM),--platform $(PLATFORM) )--tag $(IMAGE_TAG) --iidfile $(IMAGE_ID_FILE) .
+
+# IMAGE is set after .env is loaded, so that the file cannot replace it.
+# --wait fails if the service exits at once.
+up: docker-build
+	sh scripts/with-env.sh .env env IMAGE="$$(cat $(IMAGE_ID_FILE))" $(COMPOSE) up --detach --wait
+
+# Compose checks the whole file even here, so it needs an image and a valid port, but uses neither.
+down:
+	IMAGE=unused HTTP_PORT=8080 $(COMPOSE) down
 
 # Uses the ID, because another build on the same Docker could move the tag.
 test-integration: docker-build

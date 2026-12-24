@@ -1,4 +1,4 @@
-//! `scripts/with-env.sh`, which `make run` uses to load `.env`.
+//! `scripts/with-env.sh`, which `make run` and `make up` use to load `.env`.
 
 mod common;
 
