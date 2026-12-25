@@ -184,6 +184,16 @@ pub fn add_trace_ids(span: &Span, ids: TraceIds) {
     keep_in(span, ids);
 }
 
+/// The correlation ID of the request whose span this code is inside, if any.
+pub fn current_correlation_id() -> Option<String> {
+    Span::current()
+        .with_subscriber(|(id, dispatch)| {
+            let span = dispatch.downcast_ref::<Registry>()?.span(id)?;
+            kept(&span, |ids: &RequestIds| ids.correlation_id.clone())
+        })
+        .flatten()
+}
+
 /// Stores `value` in `span`, for [`kept`] to find from any span inside it.
 fn keep_in<T: Send + Sync + 'static>(span: &Span, value: T) {
     span.with_subscriber(|(id, dispatch)| {

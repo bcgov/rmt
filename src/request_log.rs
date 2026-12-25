@@ -18,7 +18,7 @@ use crate::{
 };
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
-const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
+pub const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
 
 /// Add it to a response as an [`axum::Extension`] to log its request line at `DEBUG` instead of
 /// `INFO`. For routes that are called often and tell little, such as health checks. An error

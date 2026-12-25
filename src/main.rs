@@ -283,7 +283,7 @@ mod tests {
     use super::{
         body_limit::EXTRACTOR_REJECTION,
         error::Error,
-        http_client::{Client, Limits},
+        http_client::{Client, Limits, Request as OutgoingRequest},
         log_lines::log_lines,
         logging::{self, BackgroundWriter},
         request_log::Quiet,
@@ -3212,6 +3212,372 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 2);
         let took = start.elapsed();
         assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    /// The values of `name` in each request that `upstream` received, in order.
+    async fn received(upstream: &MockServer, name: &str) -> Vec<Vec<String>> {
+        let received = upstream.received_requests().await.unwrap();
+        received
+            .iter()
+            .map(|request| {
+                let values = request.headers.get_all(name).iter();
+                values
+                    .map(|value| value.to_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_attempt_sends_the_correlation_id_of_its_request_and_not_the_request_id() {
+        let _logs = Logs::capture(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(503)).await;
+        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+
+        let request = traced_request("/any", &[("x-correlation-id", "checkout-42")]);
+        send(router, request).await;
+
+        let sent = received(&upstream, "x-correlation-id").await;
+        assert_eq!(sent, vec![vec!["checkout-42"]; 3]);
+        let request_ids = received(&upstream, "x-request-id").await;
+        assert_eq!(request_ids, vec![Vec::<String>::new(); 3]);
+    }
+
+    /// The client spans among `spans`, in the order in which they ended.
+    fn client_spans(spans: &[SpanData]) -> Vec<&SpanData> {
+        spans
+            .iter()
+            .filter(|span| span.span_kind == SpanKind::Client)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_attempt_has_a_client_span_below_the_span_of_its_request() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let ok = ResponseTemplate::new(200).set_body_string("secret");
+        let upstream = upstream_in_turn(ResponseTemplate::new(503), ok).await;
+        let address = *upstream.address();
+        let url = format!("http://secret-user:secret-pass@{address}/stock/42?key=secret#secret");
+        let router = router_calling(Client::new(Limits::default()), &url);
+
+        send(router, request("GET", "/any")).await;
+
+        let spans = spans.take();
+        let server = spans.last().unwrap();
+        assert_eq!(server.span_kind, SpanKind::Server);
+        let [first, retry] = client_spans(&spans)[..] else {
+            panic!("{spans:?}");
+        };
+        for span in [first, retry] {
+            assert_eq!(span.name, "GET");
+            assert_eq!(span.parent_span_id, server.span_context.span_id());
+            assert!(!format!("{span:?}").contains("secret"), "{span:?}");
+        }
+        let url = format!("http://{address}/stock/42");
+        let port = address.port().to_string();
+        let shared = [
+            ("http.request.method", "GET"),
+            ("network.protocol.version", "1.1"),
+            ("server.address", "127.0.0.1"),
+            ("server.port", &port),
+            ("url.full", &url),
+        ];
+        let mut failed = shared.to_vec();
+        failed.extend([("error.type", "503"), ("http.response.status_code", "503")]);
+        failed.sort_unstable();
+        assert_eq!(attributes(first), labels(&failed));
+        assert_eq!(first.status, Status::error(""));
+        let mut succeeded = shared.to_vec();
+        succeeded.extend([
+            ("http.request.resend_count", "1"),
+            ("http.response.status_code", "200"),
+        ]);
+        succeeded.sort_unstable();
+        assert_eq!(attributes(retry), labels(&succeeded));
+        assert_eq!(retry.status, Status::Unset);
+    }
+
+    #[tokio::test]
+    async fn every_attempt_sends_a_traceparent_that_names_its_own_span() {
+        for (flags, exported) in [("01", 3), ("00", 0)] {
+            let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+            let upstream = upstream(ResponseTemplate::new(503)).await;
+            let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+            let parent = format!("00-{TRACE_ID}-{PARENT_ID}-{flags}");
+            let headers = [("traceparent", &*parent), ("tracestate", "vendor=a")];
+
+            send(router, traced_request("/any", &headers)).await;
+
+            let spans = spans.take();
+            let attempts = client_spans(&spans);
+            assert_eq!(attempts.len(), exported, "{flags}");
+            let sent = received(&upstream, "traceparent").await;
+            let span_ids: HashSet<_> = sent
+                .iter()
+                .map(|values| {
+                    let [traceparent] = &values[..] else {
+                        panic!("{values:?}");
+                    };
+                    let parts: Vec<_> = traceparent.split('-').collect();
+                    assert_eq!(parts[..2], ["00", TRACE_ID], "{traceparent}");
+                    assert_eq!(parts[3], flags, "{traceparent}");
+                    assert_ne!(parts[2], PARENT_ID);
+                    parts[2].to_owned()
+                })
+                .collect();
+            assert_eq!(span_ids.len(), 3, "{sent:?}");
+            for (values, span) in sent.iter().zip(attempts) {
+                let id = span.span_context.span_id().to_string();
+                assert!(values[0].contains(&id), "{values:?} {id}");
+            }
+            let states = received(&upstream, "tracestate").await;
+            assert_eq!(states, vec![vec!["vendor=a"]; 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_telemetry_an_attempt_sends_no_trace_context() {
+        let _logs = Logs::capture(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+        let headers = [
+            ("traceparent", &*parent),
+            ("tracestate", "vendor=a"),
+            ("x-correlation-id", "checkout-42"),
+        ];
+
+        send(router, traced_request("/any", &headers)).await;
+
+        for name in ["traceparent", "tracestate"] {
+            assert_eq!(received(&upstream, name).await, [Vec::<String>::new()]);
+        }
+        let sent = received(&upstream, "x-correlation-id").await;
+        assert_eq!(sent, [["checkout-42"]]);
+    }
+
+    /// Calls the upstream from `/call`, as `call` says, behind the real middleware.
+    fn router_sending(upstream: &MockServer, call: impl Fn(&str) -> OutgoingRequest) -> Router {
+        let url = upstream.uri();
+        let request = Arc::new(Mutex::new(Some(call(&url))));
+        let calling = get(async move || {
+            let request = request.lock().unwrap().take().expect("one call");
+            Ok::<_, Error>(request.send().await?.status)
+        });
+        router_with(Router::new().route("/call", calling))
+    }
+
+    #[tokio::test]
+    async fn the_headers_of_a_request_replace_those_that_a_handler_sets() {
+        let (_logs, _spans) = Logs::capture_with_spans(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let router = router_sending(&upstream, |url| {
+            let own = HeaderValue::from_static("own");
+            Client::new(Limits::default())
+                .get(url)
+                .header(HeaderName::from_static("x-correlation-id"), own.clone())
+                .header(HeaderName::from_static("traceparent"), own.clone())
+                .header(HeaderName::from_static("tracestate"), own)
+        });
+
+        send(
+            router,
+            traced_request("/call", &[("x-correlation-id", "a")]),
+        )
+        .await;
+
+        assert_eq!(received(&upstream, "x-correlation-id").await, [["a"]]);
+        let traceparent = received(&upstream, "traceparent").await;
+        assert_eq!(traceparent[0].len(), 1, "{traceparent:?}");
+        assert_ne!(traceparent[0][0], "own");
+        let tracestate = received(&upstream, "tracestate").await;
+        assert_eq!(tracestate, [Vec::<String>::new()]);
+    }
+
+    /// Calls `url` once from a handler, and returns the `error.type` and status of the span of
+    /// that attempt. It must be marked as an error.
+    async fn failed_attempt(limits: Limits, url: &str) -> (String, Option<String>) {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let limits = Limits {
+            attempts: 1,
+            ..limits
+        };
+        let router = router_calling(Client::new(limits), url);
+        // Fails instead of hanging if a limit does not work.
+        let sending = send(router, request("GET", "/any"));
+        tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .expect("the call should end");
+
+        let spans = spans.take();
+        let [attempt] = client_spans(&spans)[..] else {
+            panic!("{spans:?}");
+        };
+        assert_eq!(attempt.status, Status::error(""));
+        assert!(!format!("{attempt:?}").contains("secret"), "{attempt:?}");
+        (
+            attribute(attempt, "error.type").expect("an error type"),
+            attribute(attempt, "http.response.status_code"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_timed_out_attempt_is_an_error_in_its_span() {
+        let attempt_limit = Limits {
+            attempt_timeout: SHORT,
+            ..UNREACHED_LIMITS
+        };
+        let call_limit = Limits {
+            call_timeout: SHORT,
+            ..UNREACHED_LIMITS
+        };
+        let connection_limit = Limits {
+            connection_timeout: SHORT,
+            ..UNREACHED_LIMITS
+        };
+        let body_limit = Limits {
+            response_body: 10,
+            ..UNREACHED_LIMITS
+        };
+        let silent = raw_upstream("", Then::Stall).await;
+        let half = "HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nsecret";
+        let large = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n";
+        let not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        // Not a status that HTTP defines. RFC 9110 has it treated like a 5xx.
+        let invalid = "HTTP/1.1 600 Unknown\r\ncontent-length: 0\r\n\r\n";
+
+        for (limits, scheme, address, error, status) in [
+            (
+                UNREACHED_LIMITS,
+                "http",
+                refusing_address().await,
+                "connection_error",
+                None,
+            ),
+            (attempt_limit, "http", silent, "timeout", None),
+            (call_limit, "http", silent, "timeout", None),
+            // The upstream never answers the TLS handshake.
+            (connection_limit, "https", silent, "timeout", None),
+            (
+                attempt_limit,
+                "http",
+                raw_upstream(half, Then::Stall).await,
+                "timeout",
+                Some("200"),
+            ),
+            (
+                UNREACHED_LIMITS,
+                "http",
+                raw_upstream(half, Then::Close).await,
+                "connection_error",
+                Some("200"),
+            ),
+            (
+                body_limit,
+                "http",
+                raw_upstream(large, Then::Stall).await,
+                "response_body_too_large",
+                Some("200"),
+            ),
+            (
+                UNREACHED_LIMITS,
+                "http",
+                raw_upstream("secret\r\n\r\n", Then::Close).await,
+                "_OTHER",
+                None,
+            ),
+            (
+                UNREACHED_LIMITS,
+                "http",
+                raw_upstream(not_found, Then::Close).await,
+                "404",
+                Some("404"),
+            ),
+            (
+                UNREACHED_LIMITS,
+                "http",
+                raw_upstream(invalid, Then::Close).await,
+                "600",
+                Some("600"),
+            ),
+        ] {
+            let url = format!("{scheme}://{address}/?key=secret");
+
+            let (error_type, status_code) = failed_attempt(limits, &url).await;
+
+            assert_eq!(error_type, error, "{url}");
+            assert_eq!(status_code.as_deref(), status, "{url} {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_cut_off_by_a_cancelled_request_is_an_error_in_its_span() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let silent = raw_upstream("", Then::Stall).await;
+        let client = Client::new(UNREACHED_LIMITS);
+        let url = format!("http://{silent}/");
+        let calling = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
+        // The request times out long before the call would.
+        let router = with_middleware(
+            Duration::from_millis(500),
+            LARGE,
+            Stopping::default(),
+            None,
+            Router::new().route("/call", calling),
+        );
+
+        send(router, request("GET", "/call")).await;
+
+        let spans = spans.take();
+        let [attempt] = client_spans(&spans)[..] else {
+            panic!("{spans:?}");
+        };
+        assert_eq!(attempt.status, Status::error(""));
+        let error = attribute(attempt, "error.type");
+        assert_eq!(error.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn an_upstream_can_have_the_headers_turned_off_and_still_have_spans() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let router = router_sending(&upstream, |url| {
+            let name = HeaderName::from_static("x-correlation-id");
+            Client::new(Limits::default())
+                .without_context_headers()
+                .get(url)
+                // What a handler sets itself is still sent.
+                .header(name, HeaderValue::from_static("own"))
+        });
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+        let headers = [("traceparent", &*parent), ("tracestate", "vendor=a")];
+
+        send(router, traced_request("/call", &headers)).await;
+
+        assert_eq!(received(&upstream, "x-correlation-id").await, [["own"]]);
+        for name in ["traceparent", "tracestate"] {
+            assert_eq!(received(&upstream, name).await, [Vec::<String>::new()]);
+        }
+        assert_eq!(client_spans(&spans.take()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_from_a_health_check_sends_the_correlation_id_but_no_trace_context() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let client = Client::new(Limits::default());
+        let url = upstream.uri();
+        let checking = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
+        let router = router_with(Router::new().route("/readyz", checking));
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
+        let headers = [("traceparent", &*parent), ("x-correlation-id", "probe")];
+
+        send(router, traced_request("/readyz", &headers)).await;
+
+        assert_eq!(received(&upstream, "x-correlation-id").await, [["probe"]]);
+        let traceparent = received(&upstream, "traceparent").await;
+        assert_eq!(traceparent, [Vec::<String>::new()]);
+        assert!(spans.take().is_empty());
     }
 
     /// The lines at `WARN`, after checking that no line of any level has anything secret.
