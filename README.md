@@ -419,7 +419,7 @@ let order = load_order(id).instrument(span).await?;
 
 - Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. With telemetry on, less severe ones are disabled, so log lines inside them still have the request's IDs, but `Span::current()` is the span around them. Do not name one as the `parent:` of a span: it would start a trace of its own, even for a request that is not sampled.
 - Log lines are not copied into the trace.
-- A span that the service creates never has the query string, a header other than a valid correlation ID and the [trace context](#trace-context), the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
+- A span that the service creates never has the query string, a header other than a valid correlation ID, the [trace context](#trace-context) and the host and port of a `Host` header that a [call to an upstream](#spans-of-calls-to-upstreams) sets, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
 - A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace. Without it, they start a trace of their own, and are exported even if the request is [not sampled](#trace-context).
 
 #### Spans of calls to upstreams
@@ -474,7 +474,7 @@ There are two metrics, both standard histograms of OpenTelemetry, in seconds. Th
 
 Neither has other labels than those below. The real path, the IDs and anything else that differs between requests would add a time series for each value.
 
-Each metric has at most 2000 time series, one for each combination of label values, which is the OpenTelemetry library's default. Measurements with any further combination are added together in one series, which has only the label `otel.metric.overflow`.
+Each metric has a time series for each of up to 2000 combinations of label values, which is the OpenTelemetry library's default. Measurements with any further combination are added together in one more series, which has only the label `otel.metric.overflow`, so a metric has at most 2001.
 
 #### Requests to the service
 
