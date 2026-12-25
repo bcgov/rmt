@@ -20,7 +20,7 @@ Never print or commit credentials. Name the variable or file that holds one inst
 
 ### Issue tracker
 
-Issues live in Gitea (`alves/rmt`), through the `tea` CLI. See [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) before any issue or pull request operation.
+Issues live in Gitea (`alvesfc/rmt`), through the `tea` CLI. See [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) before any issue or pull request operation.
 
 ### Triage labels
 
