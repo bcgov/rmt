@@ -226,27 +226,44 @@ fn on_thread<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> on
     returned
 }
 
-/// What requests are measured with.
+/// What requests and attempts to call an upstream are measured with.
 #[derive(Clone)]
 pub struct Metrics {
-    duration: Histogram<f64>,
+    requests: Histogram<f64>,
+    attempts: Histogram<f64>,
 }
 
 impl Metrics {
     pub fn new(provider: &impl MeterProvider) -> Self {
-        let duration = provider
-            .meter(env!("CARGO_PKG_NAME"))
-            .f64_histogram("http.server.request.duration")
-            .with_unit("s")
-            .with_description("Duration of HTTP server requests.")
-            .with_boundaries(DURATION_BOUNDARIES.to_vec())
-            .build();
-        Self { duration }
+        let meter = provider.meter(env!("CARGO_PKG_NAME"));
+        let histogram = |name, description| {
+            meter
+                .f64_histogram(name)
+                .with_unit("s")
+                .with_description(description)
+                .with_boundaries(DURATION_BOUNDARIES.to_vec())
+                .build()
+        };
+        Self {
+            requests: histogram(
+                "http.server.request.duration",
+                "Duration of HTTP server requests.",
+            ),
+            attempts: histogram(
+                "http.client.request.duration",
+                "Duration of HTTP client requests.",
+            ),
+        }
     }
 
-    fn record(&self, duration: Duration, labels: &[KeyValue]) {
+    fn record_request(&self, duration: Duration, labels: &[KeyValue]) {
         // In the unit of the histogram.
-        self.duration.record(duration.as_secs_f64(), labels);
+        self.requests.record(duration.as_secs_f64(), labels);
+    }
+
+    /// Records one attempt to call an upstream.
+    pub fn record_attempt(&self, duration: Duration, labels: &[KeyValue]) {
+        self.attempts.record(duration.as_secs_f64(), labels);
     }
 }
 
@@ -512,7 +529,7 @@ impl RequestTelemetry {
         span.end();
         if let Some((metrics, mut labels)) = self.measurement.take() {
             labels.extend(outcome);
-            metrics.record(duration, &labels);
+            metrics.record_request(duration, &labels);
         }
     }
 }
