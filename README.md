@@ -430,7 +430,7 @@ With [telemetry](#telemetry) on, every [attempt](GLOSSARY.md) of a [call to an u
 |---|---|
 | `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know. The span's name then has `HTTP` instead. |
 | `http.request.method_original` | The first 1024 bytes of the real method, only if the other is `_OTHER` |
-| `server.address`, `server.port` | The host and port of the URL |
+| `server.address`, `server.port` | The host and port of the URL, or of a `Host` header that the handler set, such as for a virtual host |
 | `url.full` | The first 1024 bytes of the URL, without its credentials, query string and fragment. **It has the path**, so [keep secrets out of it](#secrets-in-logs). |
 | `http.request.resend_count` | The number of the retry: `1` for the first. Absent for the first attempt. |
 | `http.response.status_code` | The status. Absent if no response arrived. |
@@ -474,6 +474,8 @@ There are two metrics, both standard histograms of OpenTelemetry, in seconds. Th
 
 Neither has other labels than those below. The real path, the IDs and anything else that differs between requests would add a time series for each value.
 
+Each metric has at most 2000 time series, one for each combination of label values, which is the OpenTelemetry library's default. Measurements with any further combination are added together in one series, which has only the label `otel.metric.overflow`.
+
 #### Requests to the service
 
 | Label | Value |
@@ -492,14 +494,14 @@ Neither has other labels than those below. The real path, the IDs and anything e
 | Label | Value |
 |---|---|
 | `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know |
-| `server.address`, `server.port` | The host and port of the URL. Never its path or query string. |
+| `server.address`, `server.port` | The host and port of the URL, or of a `Host` header that the handler set, such as for a virtual host. Never a path or query string. |
 | `http.response.status_code` | The status. Absent if no response arrived. |
 | `network.protocol.version` | The version of the response, such as `1.1`. Absent if no response arrived. |
 | `error.type` | The same as in the [spans of calls](#spans-of-calls-to-upstreams), such as `503`, `timeout` or `cancelled` |
 
 - Every attempt is measured, so a call that is [retried](#retries) adds several. So are attempts that the caller is [not sampled](#trace-context) for, and those from a [health check](#health-checks) or outside a request.
 - A duration ends when the whole response body has arrived, or when the attempt fails. The waits between attempts are not part of it.
-- Each host and port has its own time series. A handler that called addresses chosen by its callers would add them without end.
+- Each host and port has its own time series. A handler that called addresses or sent `Host` headers chosen by its callers could use up all 2000, and later ones would lose their labels.
 - The requests that send telemetry to the collector are not measured.
 
 ### Local collector

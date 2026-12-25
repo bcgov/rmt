@@ -259,11 +259,12 @@ mod tests {
     use hyper::body::{Frame, SizeHint};
     use opentelemetry::trace::{SpanId, SpanKind, Status, TracerProvider};
     use opentelemetry_sdk::{
+        error::OTelSdkResult,
         metrics::{
             InMemoryMetricExporter, SdkMeterProvider,
             data::{AggregatedMetrics, MetricData},
         },
-        trace::{InMemorySpanExporter, SdkTracer, SdkTracerProvider, SpanData},
+        trace::{InMemorySpanExporter, SdkTracer, SdkTracerProvider, SpanData, SpanProcessor},
     };
     use serde_json::Value;
     use tokio::{
@@ -355,10 +356,14 @@ mod tests {
             let provider = SdkTracerProvider::builder()
                 .with_simple_exporter(exporter.clone())
                 .build();
+            (Self::capture_for(level, &provider), Spans(exporter))
+        }
+
+        fn capture_for(level: Level, provider: &SdkTracerProvider) -> Self {
             let buffer = Buffer::default();
             let subscriber = buffer.subscriber_with_tracer(level, Some(provider.tracer("test")));
             let _guard = tracing::subscriber::set_default(subscriber);
-            (Self { buffer, _guard }, Spans(exporter))
+            Self { buffer, _guard }
         }
 
         /// Returns the lines written since the last call.
@@ -3737,6 +3742,101 @@ mod tests {
                 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0
             ]
         );
+    }
+
+    /// Delays the start or the end of every span, as a slow exporter can.
+    #[derive(Debug)]
+    struct SlowSpans {
+        start: Duration,
+        end: Duration,
+    }
+
+    impl SpanProcessor for SlowSpans {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {
+            std::thread::sleep(self.start);
+        }
+
+        fn on_end(&self, _: SpanData) {
+            std::thread::sleep(self.end);
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_is_measured_for_as_long_as_its_span_lasts() {
+        let delay = Duration::from_millis(200);
+        // One end at a time, because a measurement that misses one delay and counts the other
+        // would have the right length.
+        for (start, end) in [(delay, Duration::ZERO), (Duration::ZERO, delay)] {
+            let exporter = InMemorySpanExporter::default();
+            let provider = SdkTracerProvider::builder()
+                .with_span_processor(SlowSpans { start, end })
+                .with_simple_exporter(exporter.clone())
+                .build();
+            let _logs = Logs::capture_for(Level::INFO, &provider);
+            let spans = Spans(exporter);
+            let measured = Measured::start();
+            let upstream = upstream(ResponseTemplate::new(200)).await;
+            let router = router_calling(measured.client(Limits::default()), &upstream.uri());
+
+            send(router, request("GET", "/any")).await;
+
+            let spans = spans.take();
+            let [attempt] = client_spans(&spans)[..] else {
+                panic!("{spans:?}");
+            };
+            let lasted = attempt.end_time.duration_since(attempt.start_time).unwrap();
+            let measured = measured.only_attempts().seconds;
+            let difference = (measured - lasted.as_secs_f64()).abs();
+            assert!(
+                difference < delay.as_secs_f64() / 2.0,
+                "start {start:?}, end {end:?}: measured {measured} s, the span lasted {lasted:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_for_a_virtual_host_is_named_after_its_host_header() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let port = upstream.address().port().to_string();
+
+        for (host, address, port) in [
+            ("inventory.internal:8443", "inventory.internal", "8443"),
+            // Without a port, it is the default one of the scheme.
+            ("billing.internal", "billing.internal", "80"),
+            ("[::1]:9000", "::1", "9000"),
+            // Not a host, so the URL says more.
+            ("not a host", "127.0.0.1", &port),
+        ] {
+            let measured = Measured::start();
+            let router = router_sending(&upstream, |url| {
+                let host = HeaderValue::from_static(host);
+                measured
+                    .client(Limits::default())
+                    .get(url)
+                    .header(header::HOST, host)
+            });
+
+            send(router, request("GET", "/call")).await;
+
+            let series = measured.only_attempts();
+            let labelled = ["server.address", "server.port"].map(|name| series.label(name));
+            assert_eq!(labelled, [Some(address), Some(port)], "{host}");
+            let spans = spans.take();
+            let [attempt] = client_spans(&spans)[..] else {
+                panic!("{spans:?}");
+            };
+            let named = ["server.address", "server.port"].map(|name| attribute(attempt, name));
+            assert_eq!(named, [Some(address.to_owned()), Some(port.to_owned())]);
+        }
     }
 
     /// The lines at `WARN`, after checking that no line of any level has anything secret.

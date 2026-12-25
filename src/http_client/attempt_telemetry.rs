@@ -3,6 +3,7 @@
 
 use std::{mem, time::Instant};
 
+use axum::http::uri::Authority;
 use opentelemetry::{
     Context, KeyValue,
     propagation::TextMapPropagator,
@@ -10,7 +11,10 @@ use opentelemetry::{
 };
 use opentelemetry_http::HeaderInjector;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use reqwest::{StatusCode, Url, Version, header::HeaderMap};
+use reqwest::{
+    StatusCode, Url, Version,
+    header::{self, HeaderMap},
+};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -38,24 +42,20 @@ impl AttemptTelemetry {
     /// Starts a span below the current one, and the time of the attempt. `retry` is 0 for the
     /// first attempt.
     pub fn start(request: &reqwest::Request, retry: u32, metrics: Option<&Metrics>) -> Self {
+        // Before the span, so that both are timed alike.
+        let started = Instant::now();
         let span = tracing::info_span!("attempt", otel.kind = "client");
         let context = span.context();
         let method = known_method(request.method());
         let url = request.url();
         // What the span and the metric share. Without the path, which would give every order its
         // own time series.
+        let (host, port) = server(request);
         let mut shared = vec![
             KeyValue::new("http.request.method", method.unwrap_or("_OTHER")),
-            // An IPv6 address has brackets in a URL, but not here.
-            KeyValue::new(
-                "server.address",
-                url.host_str()
-                    .unwrap_or_default()
-                    .trim_matches(['[', ']'])
-                    .to_owned(),
-            ),
+            KeyValue::new("server.address", host),
         ];
-        if let Some(port) = url.port_or_known_default() {
+        if let Some(port) = port {
             shared.push(KeyValue::new("server.port", i64::from(port)));
         }
         if context.span().is_recording() {
@@ -72,7 +72,7 @@ impl AttemptTelemetry {
             context.span().update_name(method.unwrap_or("HTTP"));
             context.span().set_attributes(attributes);
         }
-        let measurement = metrics.map(|metrics| (metrics.clone(), Instant::now(), shared));
+        let measurement = metrics.map(|metrics| (metrics.clone(), started, shared));
         Self {
             _span: span,
             context,
@@ -139,12 +139,43 @@ impl Drop for AttemptTelemetry {
             span.set_attribute(error.clone());
             outcome.push(error);
         }
+        // Timed before the span ends, which can take a while.
+        let measurement = self
+            .measurement
+            .take()
+            .map(|(metrics, started, labels)| (metrics, started.elapsed(), labels));
         span.end();
-        if let Some((metrics, started, mut labels)) = self.measurement.take() {
+        if let Some((metrics, duration, mut labels)) = measurement {
             labels.extend(outcome);
-            metrics.record_attempt(started.elapsed(), &labels);
+            metrics.record_attempt(duration, &labels);
         }
     }
+}
+
+/// The host and port that the request is for. They are those of a `Host` header that the handler
+/// set, such as for a virtual host, and otherwise those of the URL.
+fn server(request: &reqwest::Request) -> (String, Option<u16>) {
+    let url = request.url();
+    let header = request.headers().get(header::HOST);
+    let authority = header
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok());
+    let (host, port) = match &authority {
+        Some(authority) => {
+            // Without a port in the header, it is the default one of the scheme.
+            let mut default = url.clone();
+            // Fails only for a URL without a host, which cannot be called.
+            let _ = default.set_port(None);
+            let port = authority.port_u16().or(default.port_or_known_default());
+            (authority.host(), port)
+        }
+        None => (
+            url.host_str().unwrap_or_default(),
+            url.port_or_known_default(),
+        ),
+    };
+    // An IPv6 address has brackets in both, but not here.
+    (host.trim_matches(['[', ']']).to_owned(), port)
 }
 
 /// The URL without its credentials, query string and fragment, which may hold secrets.
