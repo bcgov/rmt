@@ -424,6 +424,13 @@ mod tests {
         seconds: f64,
     }
 
+    impl Series {
+        fn label(&self, name: &str) -> Option<&str> {
+            let label = self.labels.iter().find(|(label, _)| label == name);
+            label.map(|(_, value)| value.as_str())
+        }
+    }
+
     impl Measured {
         fn start() -> Self {
             let exporter = InMemoryMetricExporter::default();
@@ -439,8 +446,29 @@ mod tests {
             test_routes_behind_middleware(SHORT, LARGE, Stopping::default(), metrics)
         }
 
-        /// Every series so far, sorted by its labels.
+        /// Every series of requests that the service received, sorted by its labels.
         fn series(&self) -> Vec<Series> {
+            self.series_of("http.server.request.duration")
+        }
+
+        /// Every series of attempts to call an upstream, sorted by its labels.
+        fn attempts(&self) -> Vec<Series> {
+            self.series_of("http.client.request.duration")
+        }
+
+        /// The only series of attempts.
+        fn only_attempts(&self) -> Series {
+            let mut series = self.attempts();
+            assert_eq!(series.len(), 1, "{series:?}");
+            series.remove(0)
+        }
+
+        /// A client whose attempts are measured here.
+        fn client(&self, limits: Limits) -> Client {
+            Client::new(limits, Some(Metrics::new(&self.provider)))
+        }
+
+        fn series_of(&self, name: &str) -> Vec<Series> {
             self.provider.force_flush().unwrap();
             let exports = self.exporter.get_finished_metrics().unwrap();
             let Some(latest) = exports.last() else {
@@ -449,6 +477,7 @@ mod tests {
             let mut series: Vec<_> = latest
                 .scope_metrics()
                 .flat_map(|scope| scope.metrics())
+                .filter(|metric| metric.name() == name)
                 .flat_map(|metric| {
                     let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
                     else {
@@ -2884,7 +2913,7 @@ mod tests {
                 .insert_header("location", "/elsewhere")
                 .set_body_string("in stock");
             let upstream = upstream(response).await;
-            let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+            let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
 
             let response = send(router, request("GET", "/any")).await;
 
@@ -2916,7 +2945,7 @@ mod tests {
         let ok = ResponseTemplate::new(200).set_body_string("in stock");
         let upstream = upstream_in_turn(ResponseTemplate::new(503), ok).await;
 
-        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+        let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
         let response = send(router, request("GET", "/any")).await;
 
         assert_eq!(response.status(), 200);
@@ -2941,7 +2970,7 @@ mod tests {
         ] {
             let response = ResponseTemplate::new(status).set_body_string("try later");
             let upstream = upstream(response).await;
-            let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+            let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
 
             let response = send(router, request("GET", "/any")).await;
 
@@ -2963,7 +2992,7 @@ mod tests {
                 attempts: limit,
                 ..Limits::default()
             };
-            let router = router_calling(Client::new(limits), &upstream.uri());
+            let router = router_calling(Client::new(limits, None), &upstream.uri());
 
             send(router, request("GET", "/any")).await;
 
@@ -2977,7 +3006,7 @@ mod tests {
     async fn attempts_of(method: Method, safe_to_repeat: bool) -> usize {
         let upstream = upstream(ResponseTemplate::new(503)).await;
         let url = upstream.uri();
-        let client = Client::new(Limits::default());
+        let client = Client::new(Limits::default(), None);
         let calling = method.clone();
         let router = router_with(Router::new().route(
             "/call",
@@ -3025,7 +3054,7 @@ mod tests {
     async fn call_told_to_retry_after(retry_after: &str) -> (StatusCode, usize, Duration) {
         let unavailable = ResponseTemplate::new(503).insert_header("retry-after", retry_after);
         let upstream = upstream_in_turn(unavailable, ResponseTemplate::new(200)).await;
-        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+        let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
 
         let start = Instant::now();
         let response = send(router, request("GET", "/any")).await;
@@ -3069,7 +3098,7 @@ mod tests {
                 attempt_timeout: Duration::from_millis(500),
                 ..UNREACHED_LIMITS
             };
-            let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+            let router = router_calling(Client::new(limits, None), &format!("http://{upstream}/"));
 
             let start = Instant::now();
             let response = send(router, request("GET", "/any")).await;
@@ -3101,7 +3130,7 @@ mod tests {
         );
         let answers = vec![(stalled, Then::Stall), (OK.to_owned(), Then::Close)];
         let (upstream, _) = raw_upstream_in_turn(answers).await;
-        let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+        let router = router_calling(Client::new(limits, None), &format!("http://{upstream}/"));
 
         let response = send(router, request("GET", "/any")).await;
 
@@ -3118,7 +3147,7 @@ mod tests {
             (OK.to_owned(), Then::Close),
         ];
         let (upstream, _) = raw_upstream_in_turn(answers).await;
-        let client = Client::new(UNREACHED_LIMITS);
+        let client = Client::new(UNREACHED_LIMITS, None);
         let router = router_calling(client, &format!("http://{upstream}/"));
 
         let start = Instant::now();
@@ -3139,7 +3168,7 @@ mod tests {
             call_timeout: Duration::from_millis(1500),
             ..UNREACHED_LIMITS
         };
-        let router = router_calling(Client::new(limits), &upstream.uri());
+        let router = router_calling(Client::new(limits, None), &upstream.uri());
         // Holds up the only thread of the test in the middle of the wait, until after the call
         // timeout.
         tokio::spawn(async {
@@ -3232,7 +3261,7 @@ mod tests {
     async fn every_attempt_sends_the_correlation_id_of_its_request_and_not_the_request_id() {
         let _logs = Logs::capture(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(503)).await;
-        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+        let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
 
         let request = traced_request("/any", &[("x-correlation-id", "checkout-42")]);
         send(router, request).await;
@@ -3258,7 +3287,7 @@ mod tests {
         let upstream = upstream_in_turn(ResponseTemplate::new(503), ok).await;
         let address = *upstream.address();
         let url = format!("http://secret-user:secret-pass@{address}/stock/42?key=secret#secret");
-        let router = router_calling(Client::new(Limits::default()), &url);
+        let router = router_calling(Client::new(Limits::default(), None), &url);
 
         send(router, request("GET", "/any")).await;
 
@@ -3302,7 +3331,7 @@ mod tests {
         for (flags, exported) in [("01", 3), ("00", 0)] {
             let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
             let upstream = upstream(ResponseTemplate::new(503)).await;
-            let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+            let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
             let parent = format!("00-{TRACE_ID}-{PARENT_ID}-{flags}");
             let headers = [("traceparent", &*parent), ("tracestate", "vendor=a")];
 
@@ -3339,7 +3368,7 @@ mod tests {
     async fn without_telemetry_an_attempt_sends_no_trace_context() {
         let _logs = Logs::capture(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(200)).await;
-        let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+        let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
         let parent = format!("00-{TRACE_ID}-{PARENT_ID}-01");
         let headers = [
             ("traceparent", &*parent),
@@ -3373,7 +3402,7 @@ mod tests {
         let upstream = upstream(ResponseTemplate::new(200)).await;
         let router = router_sending(&upstream, |url| {
             let own = HeaderValue::from_static("own");
-            Client::new(Limits::default())
+            Client::new(Limits::default(), None)
                 .get(url)
                 .header(HeaderName::from_static("x-correlation-id"), own.clone())
                 .header(HeaderName::from_static("traceparent"), own.clone())
@@ -3395,14 +3424,15 @@ mod tests {
     }
 
     /// Calls `url` once from a handler, and returns the `error.type` and status of the span of
-    /// that attempt. It must be marked as an error.
+    /// that attempt. It must be marked as an error, and measured with the same two.
     async fn failed_attempt(limits: Limits, url: &str) -> (String, Option<String>) {
         let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
         let limits = Limits {
             attempts: 1,
             ..limits
         };
-        let router = router_calling(Client::new(limits), url);
+        let measured = Measured::start();
+        let router = router_calling(measured.client(limits), url);
         // Fails instead of hanging if a limit does not work.
         let sending = send(router, request("GET", "/any"));
         tokio::time::timeout(Duration::from_secs(5), sending)
@@ -3415,14 +3445,19 @@ mod tests {
         };
         assert_eq!(attempt.status, Status::error(""));
         assert!(!format!("{attempt:?}").contains("secret"), "{attempt:?}");
-        (
-            attribute(attempt, "error.type").expect("an error type"),
-            attribute(attempt, "http.response.status_code"),
-        )
+        let error = attribute(attempt, "error.type").expect("an error type");
+        let status = attribute(attempt, "http.response.status_code");
+        let series = measured.only_attempts();
+        assert_eq!(series.requests, 1);
+        assert_eq!(series.label("error.type"), Some(&*error), "{url}");
+        let measured_status = series.label("http.response.status_code");
+        assert_eq!(measured_status, status.as_deref(), "{url}");
+        assert!(!format!("{series:?}").contains("secret"), "{series:?}");
+        (error, status)
     }
 
     #[tokio::test]
-    async fn a_failed_or_timed_out_attempt_is_an_error_in_its_span() {
+    async fn a_failed_or_timed_out_attempt_is_an_error_in_its_span_and_metric() {
         let attempt_limit = Limits {
             attempt_timeout: SHORT,
             ..UNREACHED_LIMITS
@@ -3511,10 +3546,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_attempt_cut_off_by_a_cancelled_request_is_an_error_in_its_span() {
+    async fn an_attempt_cut_off_by_a_cancelled_request_is_an_error_in_its_span_and_metric() {
         let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
         let silent = raw_upstream("", Then::Stall).await;
-        let client = Client::new(UNREACHED_LIMITS);
+        let measured = Measured::start();
+        let client = measured.client(UNREACHED_LIMITS);
         let url = format!("http://{silent}/");
         let calling = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
         // The request times out long before the call would.
@@ -3535,6 +3571,18 @@ mod tests {
         assert_eq!(attempt.status, Status::error(""));
         let error = attribute(attempt, "error.type");
         assert_eq!(error.as_deref(), Some("cancelled"));
+        let series = measured.only_attempts();
+        let port = silent.port().to_string();
+        let expected = [
+            ("error.type", "cancelled"),
+            ("http.request.method", "GET"),
+            ("server.address", "127.0.0.1"),
+            ("server.port", &port),
+        ];
+        assert_eq!(series.labels, labels(&expected));
+        // In seconds, from when the attempt started until the request timeout cut it off.
+        assert!(series.seconds > 0.25, "{series:?}");
+        assert!(series.seconds < 5.0, "{series:?}");
     }
 
     #[tokio::test]
@@ -3543,7 +3591,7 @@ mod tests {
         let upstream = upstream(ResponseTemplate::new(200)).await;
         let router = router_sending(&upstream, |url| {
             let name = HeaderName::from_static("x-correlation-id");
-            Client::new(Limits::default())
+            Client::new(Limits::default(), None)
                 .without_context_headers()
                 .get(url)
                 // What a handler sets itself is still sent.
@@ -3562,10 +3610,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_call_from_a_health_check_sends_the_correlation_id_but_no_trace_context() {
+    async fn a_call_from_a_health_check_is_measured_and_sends_no_trace_context() {
         let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(200)).await;
-        let client = Client::new(Limits::default());
+        let measured = Measured::start();
+        let client = measured.client(Limits::default());
         let url = upstream.uri();
         let checking = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
         let router = router_with(Router::new().route("/readyz", checking));
@@ -3578,6 +3627,116 @@ mod tests {
         let traceparent = received(&upstream, "traceparent").await;
         assert_eq!(traceparent, [Vec::<String>::new()]);
         assert!(spans.take().is_empty());
+        // Unlike the health check itself, it is traffic of the upstream.
+        assert_eq!(measured.attempts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_attempt_is_measured_with_the_standard_labels() {
+        let _logs = Logs::capture(Level::INFO);
+        let measured = Measured::start();
+        let ok = ResponseTemplate::new(200);
+        let unavailable = ResponseTemplate::new(503).insert_header("retry-after", "1");
+        let upstream = upstream_in_turn(unavailable, ok).await;
+        let address = *upstream.address();
+        let url = format!("http://secret-user:secret-pass@{address}/stock/42?key=secret#secret");
+        let router = router_calling(measured.client(Limits::default()), &url);
+
+        send(router, request("GET", "/any")).await;
+
+        let [failed, succeeded] = &measured.attempts()[..] else {
+            panic!("{:?}", measured.attempts());
+        };
+        let port = address.port().to_string();
+        let shared = [
+            ("http.request.method", "GET"),
+            ("network.protocol.version", "1.1"),
+            ("server.address", "127.0.0.1"),
+            ("server.port", &port),
+        ];
+        let mut expected = shared.to_vec();
+        expected.push(("http.response.status_code", "200"));
+        expected.sort_unstable();
+        assert_eq!(succeeded.labels, labels(&expected));
+        assert_eq!(succeeded.requests, 1);
+        let mut expected = shared.to_vec();
+        expected.extend([("error.type", "503"), ("http.response.status_code", "503")]);
+        expected.sort_unstable();
+        assert_eq!(failed.labels, labels(&expected));
+        assert_eq!(failed.requests, 1);
+        // Without the wait of a second between them.
+        let seconds = failed.seconds + succeeded.seconds;
+        assert!(seconds < 1.0, "{seconds}");
+    }
+
+    #[tokio::test]
+    async fn attempts_are_measured_although_the_request_is_not_sampled() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let measured = Measured::start();
+        let upstream = upstream(ResponseTemplate::new(503)).await;
+        let router = router_calling(measured.client(Limits::default()), &upstream.uri());
+        let parent = format!("00-{TRACE_ID}-{PARENT_ID}-00");
+
+        send(router, traced_request("/any", &[("traceparent", &parent)])).await;
+
+        assert!(spans.take().is_empty());
+        let series = measured.only_attempts();
+        assert_eq!(series.requests, 3);
+    }
+
+    #[tokio::test]
+    async fn methods_that_opentelemetry_does_not_know_add_no_time_series() {
+        let _logs = Logs::capture(Level::INFO);
+        let measured = Measured::start();
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+
+        for method in ["BREW", "WHEN"] {
+            let method: Method = method.parse().unwrap();
+            let router = router_sending(&upstream, |url| {
+                measured
+                    .client(Limits::default())
+                    .request(method.clone(), url)
+            });
+            send(router, request("GET", "/call")).await;
+        }
+
+        let series = measured.only_attempts();
+        assert_eq!(series.requests, 2);
+        assert_eq!(series.label("http.request.method"), Some("_OTHER"));
+    }
+
+    #[tokio::test]
+    async fn attempts_are_measured_in_seconds_with_the_recommended_buckets() {
+        let _logs = Logs::capture(Level::INFO);
+        let measured = Measured::start();
+        let upstream = upstream(ResponseTemplate::new(200)).await;
+        let router = router_calling(measured.client(Limits::default()), &upstream.uri());
+
+        send(router, request("GET", "/any")).await;
+
+        measured.provider.force_flush().unwrap();
+        let exports = measured.exporter.get_finished_metrics().unwrap();
+        let metric = exports
+            .last()
+            .unwrap()
+            .scope_metrics()
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == "http.client.request.duration")
+            .expect("the histogram of attempts");
+        assert_eq!(metric.unit(), "s");
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+            panic!("{metric:?}");
+        };
+        let bounds: Vec<_> = histogram
+            .data_points()
+            .flat_map(|point| point.bounds())
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0
+            ]
+        );
     }
 
     /// The lines at `WARN`, after checking that no line of any level has anything secret.
@@ -3605,7 +3764,7 @@ mod tests {
             let upstream = upstream_in_turn(unavailable, then).await;
             let url = secret_url(upstream.address());
 
-            let router = router_calling(Client::new(Limits::default()), &url);
+            let router = router_calling(Client::new(Limits::default(), None), &url);
             let response = send(router, request("GET", "/any")).await;
 
             let lines = warnings(&logs);
@@ -3626,7 +3785,7 @@ mod tests {
     async fn the_warning_has_the_error_of_a_call_that_still_failed() {
         let logs = Logs::capture(Level::TRACE);
         let refused = refusing_address().await;
-        let router = router_calling(Client::new(UNREACHED_LIMITS), &secret_url(refused));
+        let router = router_calling(Client::new(UNREACHED_LIMITS, None), &secret_url(refused));
 
         send(router, request("GET", "/any")).await;
 
@@ -3647,7 +3806,7 @@ mod tests {
             let response = ResponseTemplate::new(status).insert_header("retry-after", retry_after);
             let upstream = upstream(response).await;
             let url = secret_url(upstream.address());
-            let router = router_calling(Client::new(Limits::default()), &url);
+            let router = router_calling(Client::new(Limits::default(), None), &url);
 
             send(router, request("GET", "/any")).await;
 
@@ -3664,7 +3823,7 @@ mod tests {
         ];
         let (upstream, _) = raw_upstream_in_turn(answers).await;
         let url = secret_url(upstream);
-        let client = Client::new(UNREACHED_LIMITS);
+        let client = Client::new(UNREACHED_LIMITS, None);
         let calling = get(async move || Ok::<_, Error>(client.get(&url).send().await?.status));
         // The request times out long before the call would.
         let request_timeout = Duration::from_secs(1);
@@ -3753,7 +3912,7 @@ mod tests {
     ) -> String {
         let logs = Logs::capture(Level::TRACE);
         let sending = send(
-            router_calling(Client::new(limits), url),
+            router_calling(Client::new(limits, None), url),
             request("GET", path),
         );
         // Fails instead of hanging if a limit does not work.
@@ -3896,7 +4055,7 @@ mod tests {
                 attempt_timeout: Duration::from_millis(500),
                 ..UNREACHED_LIMITS
             };
-            let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+            let router = router_calling(Client::new(limits, None), &format!("http://{upstream}/"));
 
             let response = send(router, request("GET", "/any")).await;
 
@@ -3923,7 +4082,7 @@ mod tests {
         ] {
             let answers = vec![(answer.to_owned(), Then::Stall)];
             let (upstream, connections) = raw_upstream_in_turn(answers).await;
-            let router = router_calling(Client::new(limits), &format!("http://{upstream}/"));
+            let router = router_calling(Client::new(limits, None), &format!("http://{upstream}/"));
 
             let response = send(router, request("GET", "/any")).await;
 
@@ -3941,7 +4100,7 @@ mod tests {
             attempts: 1,
             ..UNREACHED_LIMITS
         };
-        let router = router_calling(Client::new(limits), &url);
+        let router = router_calling(Client::new(limits, None), &url);
 
         let exchange = async {
             let calling = tokio::spawn(send(router, request("GET", "/any")));
@@ -4001,7 +4160,7 @@ mod tests {
         let upstream = upstream(ResponseTemplate::new(200)).await;
         let url = format!("http://us%C3%A9r:p%40ss@{}/", upstream.address());
 
-        let router = router_calling(Client::new(UNREACHED_LIMITS), &url);
+        let router = router_calling(Client::new(UNREACHED_LIMITS, None), &url);
         let response = send(router, request("GET", "/any")).await;
 
         assert_eq!(response.status(), 200);
@@ -4041,7 +4200,7 @@ mod tests {
         };
         let upstream = upstream(ResponseTemplate::new(200).set_body_string("0123456789")).await;
 
-        let router = router_calling(Client::new(limits), &upstream.uri());
+        let router = router_calling(Client::new(limits, None), &upstream.uri());
         let response = send(router, request("GET", "/any")).await;
 
         assert_eq!(response.status(), 200);
@@ -4054,7 +4213,7 @@ mod tests {
         let _logs = Logs::capture(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(201)).await;
         let url = format!("{}/orders/42?dry-run=1", upstream.uri());
-        let client = Client::new(UNREACHED_LIMITS);
+        let client = Client::new(UNREACHED_LIMITS, None);
         let router = router_with(Router::new().route(
             "/call",
             get(async move || {
@@ -4086,7 +4245,7 @@ mod tests {
         let _logs = Logs::capture(Level::INFO);
         let answer = "HTTP/1.1 200 OK\r\ncontent-length: 2000000\r\n\r\n";
         let url = format!("http://{}/", raw_upstream(answer, Then::Stall).await);
-        let client = Client::new(Limits::default());
+        let client = Client::new(Limits::default(), None);
         let router = router_with(Router::new().route(
             "/call",
             get(async move || {
@@ -4123,7 +4282,7 @@ mod tests {
 
         let _logs = Logs::capture(Level::INFO);
         let upstream = upstream(ResponseTemplate::new(204)).await;
-        let router = router_calling(Client::new(UNREACHED_LIMITS), &upstream.uri());
+        let router = router_calling(Client::new(UNREACHED_LIMITS, None), &upstream.uri());
         let response = send(router, request("GET", "/success")).await;
         assert_eq!(response.status(), 204);
     }
@@ -4137,7 +4296,7 @@ mod tests {
             runtime.block_on(async {
                 let _logs = Logs::capture(Level::INFO);
                 let upstream = upstream(ResponseTemplate::new(200)).await;
-                let router = router_calling(Client::new(Limits::default()), &upstream.uri());
+                let router = router_calling(Client::new(Limits::default(), None), &upstream.uri());
                 let response = send(router, request("GET", "/any")).await;
                 assert_eq!(response.status(), 200);
             });

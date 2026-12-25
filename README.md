@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first eight milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [a metric](#metrics) of request durations, with a [local collector](#local-collector) to look at them. The ninth is in progress: there is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives), but has no metrics yet. Later milestones are listed in the [roadmap](#roadmap).
+The first nine milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [metrics](#metrics) of durations, with a [local collector](#local-collector) to look at them. There is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives) and appears in the traces and metrics. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -364,7 +364,7 @@ Axum logs why an extractor rejected a request at `TRACE`, and that text can cont
 
 ## Telemetry
 
-The service can push [telemetry](GLOSSARY.md) to an [OpenTelemetry](https://opentelemetry.io) collector. It sends [traces](#traces) and one [metric](#metrics). Set the collector's address to turn it on:
+The service can push [telemetry](GLOSSARY.md) to an [OpenTelemetry](https://opentelemetry.io) collector. It sends [traces](#traces) and [metrics](#metrics). Set the collector's address to turn it on:
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make run
@@ -465,7 +465,16 @@ A request with a valid `traceparent` header, as [W3C Trace Context](https://www.
 
 ### Metrics
 
-There is one metric, OpenTelemetry's standard histogram `http.server.request.duration`: how long requests take, in seconds. Its bucket boundaries are the recommended ones: 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5 and 10. Its count also gives the rates of requests and errors.
+There are two metrics, both standard histograms of OpenTelemetry, in seconds. Their bucket boundaries are the recommended ones: 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5 and 10. The count of each also gives the rates of its traffic and errors.
+
+| Metric | Measures |
+|---|---|
+| `http.server.request.duration` | How long the [requests](#requests-to-the-service) that the service receives take |
+| `http.client.request.duration` | How long each [attempt](GLOSSARY.md) to [call an upstream](#attempts-to-call-upstreams) takes |
+
+Neither has other labels than those below. The real path, the IDs and anything else that differs between requests would add a time series for each value.
+
+#### Requests to the service
 
 | Label | Value |
 |---|---|
@@ -477,7 +486,21 @@ There is one metric, OpenTelemetry's standard histogram `http.server.request.dur
 
 - Every request is measured, except [health checks](#health-checks), also if it is not sampled.
 - A duration ends when the response is ready to send, like `duration_ms` in the [request line](#request-lines).
-- There are no other labels. The real path, the IDs and anything else that differs between requests would add a time series for each value.
+
+#### Attempts to call upstreams
+
+| Label | Value |
+|---|---|
+| `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know |
+| `server.address`, `server.port` | The host and port of the URL. Never its path or query string. |
+| `http.response.status_code` | The status. Absent if no response arrived. |
+| `network.protocol.version` | The version of the response, such as `1.1`. Absent if no response arrived. |
+| `error.type` | The same as in the [spans of calls](#spans-of-calls-to-upstreams), such as `503`, `timeout` or `cancelled` |
+
+- Every attempt is measured, so a call that is [retried](#retries) adds several. So are attempts that the caller is [not sampled](#trace-context) for, and those from a [health check](#health-checks) or outside a request.
+- A duration ends when the whole response body has arrived, or when the attempt fails. The waits between attempts are not part of it.
+- Each host and port has its own time series. A handler that called addresses chosen by its callers would add them without end.
+- The requests that send telemetry to the collector are not measured.
 
 ### Local collector
 
@@ -490,7 +513,7 @@ make run               # Or make up.
 curl http://127.0.0.1:8080/
 ```
 
-Open <http://127.0.0.1:3000> and choose **Explore**. Traces are in the **Tempo** data source, where they appear a few seconds after their request. The metric is in **Prometheus** as `http_server_request_duration_seconds`, after up to 60 seconds or when the service stops. `make infra-down` stops and removes the collector.
+Open <http://127.0.0.1:3000> and choose **Explore**. Traces are in the **Tempo** data source, where they appear a few seconds after their request. The metrics are in **Prometheus** as `http_server_request_duration_seconds` and, once a service has called an upstream, `http_client_request_duration_seconds`, after up to 60 seconds or when the service stops. `make infra-down` stops and removes the collector.
 
 - The same `.env` works for `make run` and `make up`. With `make up`, a set `OTEL_EXPORTER_OTLP_ENDPOINT` is replaced by the local collector's address, so **it can send only to this collector**. To send the container's telemetry elsewhere, run the image yourself.
 - Grafana (port 3000) and OTLP over HTTP (port 4318) are published only on `127.0.0.1`, so your network cannot reach them. Both ports must be free.
@@ -587,7 +610,7 @@ async fn stock(client: &Client, base_url: &str) -> Result<Bytes, Error> {
 - `send` returns every HTTP status as a normal response, even after the [retries](#retries) run out, with its `status`, `headers` and whole `body`. `require_success` turns any status but a 2xx into an error.
 - `request` takes any method but `CONNECT`, and `header` and `body` add to a request. `safe_to_repeat` lets it be [retried](#retries).
 - A call makes up to 3 [attempts](GLOSSARY.md): see [retries](#retries).
-- Each attempt has a [span](#spans-of-calls-to-upstreams), and tells the upstream [which operation it belongs to](#what-an-upstream-receives).
+- Each attempt has a [span](#spans-of-calls-to-upstreams) and is [measured](#attempts-to-call-upstreams), and tells the upstream [which operation it belongs to](#what-an-upstream-receives).
 - Redirects are returned, not followed, so that credentials do not reach an unexpected host.
 - Proxy variables such as `HTTP_PROXY` have no effect.
 - Certificates are always verified, against those that the system trusts. The client has no way to turn this off.
@@ -613,12 +636,12 @@ So that the logs and spans of an upstream connect to those of the service, each 
 To keep internal IDs from an upstream, such as a third party, turn the headers off for its client. Its calls still have their spans, and headers that the handler adds are still sent:
 
 ```rust
-let client = Client::new(Limits::default()).without_context_headers();
+let client = Client::new(Limits::default(), metrics).without_context_headers();
 ```
 
 ### Limits of a call
 
-These always apply. Each upstream's client can have others, set in code:
+These always apply. Each upstream's client can have others, set in code. The `metrics` here and above are those of the service: see [add an upstream](#add-an-upstream).
 
 | Field of `Limits` | Covers | Default |
 |---|---|---|
@@ -629,7 +652,8 @@ These always apply. Each upstream's client can have others, set in code:
 | `attempts` | The number of [attempts](GLOSSARY.md), including the first. 1 turns [retries](#retries) off. | 3 |
 
 ```rust
-let client = Client::new(Limits { attempt_timeout: Duration::from_secs(5), ..Limits::default() });
+let limits = Limits { attempt_timeout: Duration::from_secs(5), ..Limits::default() };
+let client = Client::new(limits, metrics);
 ```
 
 **Keep `call_timeout` below [`HTTP_REQUEST_TIMEOUT_MS`](#request-timeout)**, 10 seconds by default. Otherwise that timeout expires first, and the caller gets a 503 without the cause in the logs. Nothing checks this. If a handler makes several calls one after another, their call timeouts add up.
@@ -727,7 +751,7 @@ To handle a failure yourself, match on `CallError`. To add context to one, chang
    ```
 
 2. Add the variable to the table in [configuration](#configuration), `.env.example` and `compose.yaml`. See [local values](#local-values).
-3. Create one `Client` for the upstream at startup, in `src/main.rs`, and give it to the handlers that need it. For a third party, consider [turning off the headers](#what-an-upstream-receives) that have internal IDs. Clones share their connections. `Client::new` panics if the system has no trusted certificates.
+3. Create one `Client` for the upstream at startup, in `src/main.rs`, and give it to the handlers that need it. Pass it the metrics that the router gets, `telemetry.as_ref().map(Telemetry::metrics)`, so that its attempts are [measured](#attempts-to-call-upstreams). They are `None` with telemetry off. For a third party, consider [turning off the headers](#what-an-upstream-receives) that have internal IDs. Clones share their connections. `Client::new` panics if the system has no trusted certificates.
 4. Remove the lint exception on `mod http_client` in `src/main.rs`, which is there only because the shipped service does not use the client. Then delete what the compiler reports as unused.
 
 An upstream that fails does not change [`/readyz`](#health-checks): taking every instance out of service would turn a partial failure into a full outage.
@@ -736,7 +760,6 @@ An upstream that fails does not change [`/readyz`](#health-checks): taking every
 
 | Not included | Why |
 |---|---|
-| Metrics for calls | They come later in this milestone |
 | A circuit breaker or a retry budget | A service needs one only for some upstreams. See [ADR 0006](docs/adr/0006-bounded-retries-without-circuit-breaker.md). |
 | Streamed request or response bodies | The attempt timeout and the body limit cover the whole body |
 | HTTP/2 | HTTP/1.1 is enough for a few calls at a time |
@@ -886,7 +909,7 @@ Implement each milestone independently while preserving existing functionality.
   - Telemetry flushed on shutdown
   - Optional telemetry collector in Docker Compose
 
-- [ ] **Resilient communication**
+- [x] **Resilient communication**
   - HTTP client
   - Timeouts
   - Bounded retries

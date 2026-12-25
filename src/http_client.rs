@@ -1,6 +1,6 @@
 //! Calls other services over HTTP. See "HTTP client" in `README.md`.
 
-mod span;
+mod attempt_telemetry;
 
 use std::{
     io, iter,
@@ -20,9 +20,10 @@ use crate::{
     error::{self, Error},
     logging,
     request_log::X_CORRELATION_ID,
+    telemetry::Metrics,
 };
 
-use span::AttemptSpan;
+use attempt_telemetry::AttemptTelemetry;
 
 /// The longest wait before the first retry. It doubles for each later one.
 const FIRST_WAIT_CAP: Duration = Duration::from_millis(100);
@@ -66,11 +67,14 @@ pub struct Client {
     http: reqwest::Client,
     limits: Limits,
     context_headers: bool,
+    metrics: Option<Metrics>,
 }
 
 impl Client {
+    /// `metrics` measures each attempt. It is `None` if telemetry is off.
+    ///
     /// Panics if the system has no trusted certificates, even if the upstream uses `http://`.
-    pub fn new(limits: Limits) -> Self {
+    pub fn new(limits: Limits, metrics: Option<Metrics>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(limits.connection_timeout)
             // A redirect could take credentials to another host.
@@ -85,6 +89,7 @@ impl Client {
             http,
             limits,
             context_headers: true,
+            metrics,
         }
     }
 
@@ -108,6 +113,7 @@ impl Client {
             http: self.http.request(method, url),
             limits: self.limits,
             context_headers: self.context_headers,
+            metrics: self.metrics.clone(),
             safe_to_repeat: false,
         }
     }
@@ -121,6 +127,7 @@ pub struct Request {
     readable_credentials: bool,
     limits: Limits,
     context_headers: bool,
+    metrics: Option<Metrics>,
     safe_to_repeat: bool,
 }
 
@@ -151,6 +158,7 @@ impl Request {
             readable_credentials,
             limits,
             context_headers,
+            metrics,
             safe_to_repeat,
         } = self;
         let (client, request) = http.build_split();
@@ -187,18 +195,18 @@ impl Request {
         let mut log = RetryLog {
             upstream: &upstream,
             progress: Progress {
+                started: Instant::now(),
                 attempts: 1,
-                span: None,
+                current: None,
             },
             outcome: None,
         };
-        let started = Instant::now();
         let calling = attempts(
             &client,
             &request,
-            started,
             limits,
             context_headers,
+            metrics.as_ref(),
             &failed,
             &mut log.progress,
         );
@@ -206,8 +214,8 @@ impl Request {
             .await
             .unwrap_or_else(|_| Err(Failure::timed_out(&failed, "the call")));
         // Only the call timeout leaves an attempt in progress.
-        if let Some(span) = log.progress.span.take() {
-            span.finish(result.as_ref().err().map(|failure| failure.error_type));
+        if let Some(attempt) = log.progress.current.take() {
+            attempt.finish(result.as_ref().err().map(|failure| failure.error_type));
         }
         log.outcome = Some(match &result {
             Ok((status, ..)) => Ok(*status),
@@ -284,7 +292,7 @@ struct Failure {
     error: CallError,
     /// Whether another attempt may get a response.
     transient: bool,
-    /// The `error.type` in the span of the attempt.
+    /// The `error.type` in the span and the metric of the attempt.
     error_type: &'static str,
 }
 
@@ -375,19 +383,21 @@ fn is_transient_status(status: StatusCode) -> bool {
 
 /// How far a call has got, kept outside [`attempts`] for when its future is dropped.
 struct Progress {
+    /// When the call started.
+    started: Instant,
     /// The attempts so far, including one in progress.
     attempts: u32,
-    /// The span of the attempt in progress.
-    span: Option<AttemptSpan>,
+    /// The telemetry of the attempt in progress.
+    current: Option<AttemptTelemetry>,
 }
 
 /// Makes the attempts of a call, and returns how the last one ended.
 async fn attempts(
     client: &reqwest::Client,
     request: &reqwest::Request,
-    started: Instant,
     limits: Limits,
     context_headers: bool,
+    metrics: Option<&Metrics>,
     failed: &str,
     progress: &mut Progress,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
@@ -398,9 +408,11 @@ async fn attempts(
         // Kept apart from the result, because the body that follows the header can be lost.
         let mut asked_for: Option<RetryAfter> = None;
         let retry = progress.attempts - 1;
-        let span = progress.span.insert(AttemptSpan::start(&request, retry));
+        let telemetry = progress
+            .current
+            .insert(AttemptTelemetry::start(&request, retry, metrics));
         if context_headers {
-            span.add_trace_context(request.headers_mut());
+            telemetry.add_trace_context(request.headers_mut());
         }
         let attempt = attempt(
             client,
@@ -408,13 +420,13 @@ async fn attempts(
             limits.response_body,
             failed,
             &mut asked_for,
-            span,
+            telemetry,
         );
         let result = timeout(limits.attempt_timeout, attempt)
             .await
             .unwrap_or_else(|_| Err(Failure::timed_out(failed, "the attempt")));
-        if let Some(span) = progress.span.take() {
-            span.finish(result.as_ref().err().map(|failure| failure.error_type));
+        if let Some(telemetry) = progress.current.take() {
+            telemetry.finish(result.as_ref().err().map(|failure| failure.error_type));
         }
         let transient = match &result {
             Ok((status, ..)) => is_transient_status(*status),
@@ -426,12 +438,16 @@ async fn attempts(
         let asked_for = asked_for.map_or(Duration::ZERO, RetryAfter::wait);
         let wait = random_wait(progress.attempts).max(asked_for);
         // An attempt that the wait leaves no time for would only replace this result.
-        if wait >= limits.call_timeout.saturating_sub(started.elapsed()) {
+        if wait
+            >= limits
+                .call_timeout
+                .saturating_sub(progress.started.elapsed())
+        {
             return result;
         }
         sleep(wait).await;
         // A busy service can wake up long after the wait should have ended.
-        if started.elapsed() >= limits.call_timeout {
+        if progress.started.elapsed() >= limits.call_timeout {
             return result;
         }
         progress.attempts += 1;
@@ -473,7 +489,7 @@ async fn attempt(
     body_limit: usize,
     failed: &str,
     asked_for: &mut Option<RetryAfter>,
-    span: &mut AttemptSpan,
+    telemetry: &mut AttemptTelemetry,
 ) -> Result<(StatusCode, HeaderMap, Bytes), Failure> {
     let library_error = |error: reqwest::Error| {
         let transient = is_transient_error(&error);
@@ -499,7 +515,7 @@ async fn attempt(
     };
 
     let mut response = client.execute(request).await.map_err(library_error)?;
-    span.record_response(response.status(), response.version());
+    telemetry.record_response(response.status(), response.version());
     *asked_for = RetryAfter::of(response.headers());
     // The length of the body that follows, so 0 for HEAD, whatever its header says.
     if response
