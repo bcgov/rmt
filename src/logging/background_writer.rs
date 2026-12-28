@@ -2,7 +2,6 @@ use std::{
     fs,
     io::{self, Write as _},
     mem,
-    os::fd::AsFd as _,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::Duration,
@@ -24,10 +23,6 @@ pub const QUEUE_LIMIT: usize = 4 * 1024 * 1024;
 /// How long an exit that is not a shutdown, such as a failed start, waits for its log lines. A
 /// stdout that is read takes them far sooner.
 const EXIT_FLUSH_LIMIT: Duration = Duration::from_secs(1);
-
-/// What a pipe that can be written to takes without waiting. POSIX promises this much, and macOS
-/// no more.
-const PIPE_BUF: usize = 512;
 
 /// Writes log lines from a thread of its own, so that the thread that logs them never waits.
 ///
@@ -117,16 +112,16 @@ impl BackgroundWriter {
     }
 
     /// Writes the lines of an [`unwritten`](Self::unwritten) writer to stdout from this thread,
-    /// for a start that fails because no thread can be started. Lines that stdout does not take
-    /// within [`EXIT_FLUSH_LIMIT`] are lost, unless it is a regular file, which cannot stall.
+    /// for a start that fails because no thread can be started. They are lost if stdout does not
+    /// take them within [`EXIT_FLUSH_LIMIT`], or is something that cannot be written without
+    /// waiting, such as a socket. A regular file is written without a limit, as it cannot stall.
     pub fn write_without_thread(&self) {
         let lines = self.take_lines();
-        // Anything else, or anything unknown, may never take them.
         if fs::metadata("/dev/stdout").is_ok_and(|stdout| stdout.is_file()) {
             let _ = io::stdout().write_all(&lines);
         } else {
             // There is nowhere to report that they were not written.
-            let _ = write_when_writable(&lines);
+            let _ = write_without_waiting(&lines);
         }
     }
 
@@ -225,27 +220,32 @@ impl<'writer> MakeWriter<'writer> for BackgroundWriter {
     }
 }
 
-/// Writes `lines` to stdout, each time only as much as it can take without waiting, and gives up
-/// after [`EXIT_FLUSH_LIMIT`]. Tokio can wait for stdout without another thread. Its mode is left
-/// as it is, because every process that has the same pipe shares it.
-fn write_when_writable(mut lines: &[u8]) -> io::Result<()> {
+/// Writes `lines` to a pipe or a terminal on stdout, and gives up after [`EXIT_FLUSH_LIMIT`].
+/// Tokio can wait for it without another thread.
+fn write_without_waiting(lines: &[u8]) -> io::Result<()> {
     let runtime = runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
     runtime.block_on(async {
+        // Opened anew, stdout has a nonblocking mode of its own. Changing the mode of the one that
+        // the service was given would change it for every process that shares it, and a write in
+        // that mode can wait for good: another writer can fill the pipe at any time. Only Linux
+        // can do this, and not for a socket.
+        let stdout = pipe::OpenOptions::new()
+            // Also opens a terminal.
+            .unchecked(true)
+            .open_sender("/proc/self/fd/1")?;
         let write = async {
-            while !lines.is_empty() {
-                // "Unchecked" also takes a socket or a terminal, and does not make it
-                // nonblocking. Registered anew each time: Tokio would otherwise remember that
-                // stdout could be written, although the last piece may have filled it.
-                let copy = io::stdout().as_fd().try_clone_to_owned()?;
-                let stdout = pipe::Sender::from_owned_fd_unchecked(copy)?;
-                stdout.writable().await?;
-                match stdout.try_write(&lines[..lines.len().min(PIPE_BUF)]) {
-                    Ok(written) => lines = &lines[written..],
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(error),
+            // One write for each line: a pipe takes a line as short as these whole or not at all.
+            for mut line in lines.split_inclusive(|&byte| byte == b'\n') {
+                while !line.is_empty() {
+                    stdout.writable().await?;
+                    match stdout.try_write(line) {
+                        Ok(written) => line = &line[written..],
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             Ok(())

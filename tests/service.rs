@@ -52,6 +52,7 @@ fn assert_startup_failure(output: &Output) {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_log_writer_that_cannot_start_is_logged() {
     let output = service(&[NO_THREADS]).output().unwrap();
@@ -64,6 +65,7 @@ fn a_log_writer_that_cannot_start_is_logged() {
     assert!(lines[0]["error"].is_string(), "{lines:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn invalid_variables_are_logged_even_if_the_log_writer_cannot_start() {
     let output = service(&[NO_THREADS, ("LOG_LEVEL", "secret-level")])
@@ -794,20 +796,19 @@ fn a_stalled_stdout_does_not_keep_a_start_short_of_descriptors_from_exiting() {
     }
 }
 
-/// Such as the socket to a system's log collector.
+/// Such as the socket to a system's log collector. A socket cannot be written without waiting and
+/// without changing it for others, so the line is lost.
 #[test]
-fn a_log_writer_that_cannot_start_is_logged_to_a_socket() {
-    let (stdout, reader) = UnixStream::pair().unwrap();
+fn a_log_writer_that_cannot_start_writes_nothing_to_a_socket() {
+    let (stdout, mut reader) = UnixStream::pair().unwrap();
     let mut command = service(&[NO_THREADS]);
     command.stdout(OwnedFd::from(stdout));
 
     assert_start_fails(command);
 
     let mut written = Vec::new();
-    BufReader::new(reader).read_to_end(&mut written).unwrap();
-    let lines = log_lines(&written);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["message"], "cannot start log writer");
+    reader.read_to_end(&mut written).unwrap();
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[test]
@@ -820,6 +821,49 @@ fn a_stalled_socket_does_not_keep_a_failed_start_from_exiting() {
     command.stdout(OwnedFd::from(stdout));
 
     assert_start_fails(command);
+}
+
+#[test]
+fn another_writer_on_the_pipe_does_not_keep_a_failed_start_from_exiting() {
+    let (mut reader, writer) = full_pipe();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(writer);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    // Long enough for the service to be waiting for room.
+    thread::sleep(Duration::from_millis(200));
+
+    // The writer of `full_pipe`, which already waits, takes the room before the service can.
+    reader.read_exact(&mut [0; 4096]).unwrap();
+
+    let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
+        let _ = child.kill();
+        panic!("still running");
+    };
+    assert_eq!(status.code(), Some(1), "{status}");
+}
+
+/// A pipe on Linux has 16 pages, so this leaves one, which the first write takes. After that the
+/// pipe does not say that it can be written to, although the page has room.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_almost_full_pipe_gets_only_whole_lines() {
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(&[b'\n'; 15 * 4096]).unwrap();
+    let mut command = service(&[
+        NO_THREADS,
+        ("HTTP_HOST", "host"),
+        ("HTTP_PORT", "port"),
+        ("LOG_LEVEL", "level"),
+    ]);
+    command.stdout(writer);
+
+    assert_start_fails(command);
+
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written).unwrap();
+    let lines = log_lines(&written[15 * 4096..]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
 }
 
 /// The mode is shared with every process that has the same pipe, such as the one that started
