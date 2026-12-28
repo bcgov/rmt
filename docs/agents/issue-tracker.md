@@ -1,10 +1,10 @@
 # Issue tracker: Gitea
 
-Issues and specs for this repo live as Gitea issues in `alves/rmt`, at <https://github.com/bcgov/rmt/issues>. Use the `tea` CLI for all operations.
+Issues and specs for this repo live as Gitea issues in `alvesfc/rmt`, at <https://github.com/bcgov/rmt/issues>. Use the `tea` CLI for all operations.
 
 ## Conventions
 
-Every command below also needs `--repo alves/rmt` and a login. `agentfc` is the agent's login: pass `--login agentfc` where `tea login list` shows it, because it may not be the default there. On other machines, use the login configured for this Gitea server.
+Every command below also needs `--repo alvesfc/rmt` and `--login <login>`. Each machine has its own agent user in Gitea, so never assume a name: use the login that `tea login list` shows for <https://gitea.example.invalid>. If there is none, or more than one, ask which to use instead of creating one.
 
 - **Create an issue**: `tea issues create --title "..." --description "..." --labels "..."`. For a multi-line description, write it to a file and pass `--description "$(cat <file>)"`.
 - **Read an issue**: `tea issues <n> --comments`. Add `--output json` for machine-readable output.
