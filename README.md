@@ -272,6 +272,7 @@ A line can have more fields, also top-level and in `snake_case`:
 |---|---|---|---|
 | The service is ready | `INFO` | `listening` | `address` |
 | A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
+| The thread that writes the log cannot be started | `ERROR` | `cannot start log writer` | `error` |
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
 | A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms`, `error` |
 | A connection fails, or its [headers time out](#header-timeout) | `DEBUG` | `connection closed` | `error` |
@@ -286,7 +287,7 @@ A line can have more fields, also top-level and in `snake_case`:
 | The [flush on shutdown](#graceful-shutdown) fails or runs out of time | `WARN` | `telemetry flush failed` | `error` |
 | Lines were [dropped](#dropped-lines) | `WARN` | `log lines dropped` | `count`: how many |
 
-After either startup error the service exits with code 1 and prints nothing on stderr. Before a failed start or a panic ends the process, it waits at most 1 second for stdout to take its lines.
+After any of these three startup errors the service exits with code 1 and prints nothing on stderr. Before a failed start or a panic ends the process, it waits at most 1 second for stdout to take its lines. The one exception is a start on which no thread can be started: it waits that long only if stdout is a pipe, as in a container.
 
 `LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. The OpenTelemetry library's own lines are hidden at every level, because it would write one for every failed export.
 

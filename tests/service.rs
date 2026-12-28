@@ -8,8 +8,10 @@ mod collector;
 mod http;
 
 use std::{
+    fs::{self, File},
     io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::Path,
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, Mutex,
@@ -33,6 +35,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter than the default shutdown timeout, so that a test fails if the service waits for it.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A stack too large to allocate, so that no thread can start, as when the process may not have
+/// more threads.
+const NO_THREADS: (&str, &str) = ("RUST_MIN_STACK", "1000000000000000");
+
 /// The service with only the given variables set.
 fn service(variables: &[(&str, &str)]) -> Command {
     let mut command = Command::new(SERVICE);
@@ -43,6 +49,47 @@ fn service(variables: &[(&str, &str)]) -> Command {
 fn assert_startup_failure(output: &Output) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn a_log_writer_that_cannot_start_is_logged() {
+    let output = service(&[NO_THREADS]).output().unwrap();
+
+    assert_startup_failure(&output);
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["level"], "ERROR");
+    assert_eq!(lines[0]["message"], "cannot start log writer");
+    assert!(lines[0]["error"].is_string(), "{lines:?}");
+}
+
+#[test]
+fn invalid_variables_are_logged_even_if_the_log_writer_cannot_start() {
+    let output = service(&[NO_THREADS, ("LOG_LEVEL", "secret-level")])
+        .output()
+        .unwrap();
+
+    assert_startup_failure(&output);
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["message"], "invalid configuration");
+    assert_eq!(lines[0]["variable"], "LOG_LEVEL");
+}
+
+/// Unlike a pipe, a file cannot stall, and is written without a time limit.
+#[test]
+fn a_log_writer_that_cannot_start_is_logged_to_a_file() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-log-writer.log");
+
+    let status = service(&[NO_THREADS])
+        .stdout(File::create(&path).unwrap())
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(1), "{status}");
+    let lines = log_lines(&fs::read(&path).unwrap());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["message"], "cannot start log writer");
 }
 
 fn is_port_taken(line: &Value) -> bool {
@@ -714,23 +761,21 @@ fn full_pipe() -> (PipeReader, PipeWriter) {
 fn a_stalled_stdout_does_not_keep_a_failed_start_from_exiting() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port().to_string();
-    for (variable, value, expected) in [
-        ("LOG_LEVEL", "loud", 1),
-        ("HTTP_PORT", &*port, 1),
+    for (variables, expected) in [
+        (&[("LOG_LEVEL", "loud")][..], 1),
+        (&[("HTTP_PORT", &*port)], 1),
         // A panic while the async runtime is built.
-        ("TOKIO_WORKER_THREADS", "0", 101),
+        (&[("TOKIO_WORKER_THREADS", "0")], 101),
+        (&[NO_THREADS], 1),
     ] {
         let (_reader, writer) = full_pipe();
-        let mut child = service(&[(variable, value)])
-            .stdout(writer)
-            .spawn()
-            .unwrap();
+        let mut child = service(variables).stdout(writer).spawn().unwrap();
 
         let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
             let _ = child.kill();
-            panic!("still running with {variable}={value}");
+            panic!("still running with {variables:?}");
         };
-        assert_eq!(status.code(), Some(expected), "{variable}={value}");
+        assert_eq!(status.code(), Some(expected), "{variables:?}");
     }
 }
 

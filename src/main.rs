@@ -20,7 +20,7 @@ mod telemetry;
 #[path = "../tests/common/log_lines.rs"]
 mod log_lines;
 
-use std::{process::ExitCode, time::Duration};
+use std::{io, process::ExitCode, time::Duration};
 
 use axum::{
     Router,
@@ -35,8 +35,9 @@ use tokio::{
     net::TcpListener,
     runtime::{Builder, Handle, Runtime},
 };
+use tracing::Level;
 
-use config::Config;
+use config::{Config, InvalidSetting};
 use error::Error;
 use logging::{BackgroundWriter, FlushOnPanic};
 use server::Server;
@@ -54,20 +55,17 @@ fn main() -> ExitCode {
         .as_ref()
         .map_or(Config::default().log_level, |config| config.log_level);
     // Every line goes through this, so that no thread waits for stdout.
-    let logs = BackgroundWriter::start(std::io::stdout(), log_level);
+    let logs = match BackgroundWriter::start(std::io::stdout(), log_level) {
+        Ok(logs) => logs,
+        Err(error) => return fail_without_log_writer(log_level, config.err(), &error),
+    };
     let _flush = FlushOnPanic(logs.clone());
 
     let config = match config {
         Ok(config) => config,
         Err(invalid) => {
             logging::init(log_level, logs.clone(), None);
-            for setting in invalid {
-                tracing::error!(
-                    variable = setting.name,
-                    expected = setting.expected,
-                    "invalid configuration"
-                );
-            }
+            log_invalid(invalid);
             logs.flush_before_exit();
             return ExitCode::FAILURE;
         }
@@ -92,6 +90,33 @@ fn main() -> ExitCode {
     // Dropping it instead would wait for blocking code.
     workers.shutdown_background();
     code
+}
+
+fn log_invalid(settings: Vec<InvalidSetting>) {
+    for setting in settings {
+        tracing::error!(
+            variable = setting.name,
+            expected = setting.expected,
+            "invalid configuration"
+        );
+    }
+}
+
+/// Ends a start on which the thread that writes the log cannot be started. An invalid
+/// configuration is reported as on any other start.
+fn fail_without_log_writer(
+    log_level: Level,
+    invalid: Option<Vec<InvalidSetting>>,
+    error: &io::Error,
+) -> ExitCode {
+    let logs = BackgroundWriter::unwritten();
+    logging::init(log_level, logs.clone(), None);
+    match invalid {
+        Some(invalid) => log_invalid(invalid),
+        None => tracing::error!(%error, "cannot start log writer"),
+    }
+    logs.write_without_thread();
+    ExitCode::FAILURE
 }
 
 fn runtime(builder: &mut Builder) -> Runtime {
@@ -2328,7 +2353,7 @@ mod tests {
                     stopping,
                     times,
                     // Unused, because `logs` gets the lines directly.
-                    BackgroundWriter::start(io::sink(), Level::INFO),
+                    BackgroundWriter::start(io::sink(), Level::INFO).unwrap(),
                     async |_| {},
                     async || match received.recv().await {
                         Some(signal) => signal,
