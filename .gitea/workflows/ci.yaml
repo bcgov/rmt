@@ -1,13 +1,21 @@
 name: ci
 
+# A change that only touches Markdown runs no job, because neither the build nor any test reads it.
+# Before the build or a test reads a Markdown file, change `paths-ignore` in both places so that no
+# pattern matches that file. Do not add a `!` pattern for it: Gitea would then ignore every other
+# file.
 on:
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
   # A merge can differ from what its pull request tested, if main has moved on since.
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
 
 env:
   RUSTUP_VERSION: 1.29.4
