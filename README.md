@@ -662,7 +662,7 @@ A request for it is like any other: it has an `INFO` [request line](#request-lin
 | `HEAD` | Every `GET` endpoint is also described for `HEAD`, which gets the same status and headers without a body, so its responses describe no content. No handler declares it. |
 | Title and version | The Cargo package's name and version |
 | Contact, licence and servers | Absent, because they depend on the service and where it runs |
-| Operation ID | The name of the handler's function, followed by `_head` for `HEAD`. **Renaming a handler changes generated clients.** |
+| Operation ID | The name of the handler's function, followed by `-head` for `HEAD`. **Renaming a handler changes generated clients.** |
 | Response headers | Every described response has `X-Request-ID` and `X-Correlation-ID` |
 | Request header | Every operation has the optional `X-Correlation-ID`, limited to the [values that are accepted](#request-and-correlation-ids). An invalid one is replaced and does not fail the request. |
 | Shared errors | Every operation has 500 and 503, and one with a request body also has 413. A handler that declares one of these itself keeps its declaration. Another operation also answers 413 to a request that declares a body over the [limit](#request-body-limit), which the description leaves out. |
