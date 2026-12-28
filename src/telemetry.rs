@@ -85,9 +85,9 @@ const BATCH_SIZE: usize = 512;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 /// What is logged for a response that is not OTLP, such as a web page.
 const UNREADABLE: &str = "the collector's response could not be read";
-/// The most bytes of a text that the client chose, such as the path. Bounds the memory of spans
-/// that wait while the collector is down.
-const TEXT_LIMIT: usize = 1024;
+/// The most bytes of the caller's `tracestate` that are kept. Bounds the memory of spans that wait
+/// while the collector is down.
+const TRACESTATE_LIMIT: usize = 1024;
 
 /// The running export of traces and metrics.
 pub struct Telemetry {
@@ -433,7 +433,7 @@ impl RequestTelemetry {
         metrics: Option<&Metrics>,
     ) -> Self {
         // The route's pattern, because the real path would give every order its own span name
-        // and time series.
+        // and time series, and can hold personal data.
         let route = request.extensions().get::<MatchedPath>();
         let route = route.map(MatchedPath::as_str);
         if route.is_some_and(health::is_check) {
@@ -466,16 +466,12 @@ impl RequestTelemetry {
                 name = format!("{name} {route}");
             }
             let mut attributes = shared.clone();
+            // Neither the real path nor a method that the client made up: see "Secrets in logs"
+            // in `README.md`.
             attributes.extend([
-                // Without the query string, which may hold secrets.
-                KeyValue::new("url.path", cut_off(request.uri().path())),
                 KeyValue::new("request_id", ids.request_id.clone()),
                 KeyValue::new("correlation_id", ids.correlation_id.clone()),
             ]);
-            if method.is_none() {
-                let original = cut_off(request.method().as_str());
-                attributes.push(KeyValue::new("http.request.method_original", original));
-            }
             if let Some(version) = protocol_version(request.version()) {
                 attributes.push(KeyValue::new("network.protocol.version", version));
             }
@@ -558,8 +554,8 @@ fn caller_context(headers: &HeaderMap) -> Option<Context> {
         .filter(|member| TraceState::from_str(member).is_ok())
         .collect::<Vec<_>>()
         .join(",");
-    // Kept with each waiting span, so bounded like the other text of a client.
-    if state.len() <= TEXT_LIMIT {
+    // Kept with each waiting span, and the caller chooses it, so bounded.
+    if state.len() <= TRACESTATE_LIMIT {
         carrier.insert("tracestate".to_owned(), state);
     }
     let context = TraceContextPropagator::new().extract_with_context(&Context::new(), &carrier);
@@ -587,10 +583,6 @@ pub fn known_method(method: &Method) -> Option<&'static str> {
         "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE",
     ];
     KNOWN.into_iter().find(|known| method == known)
-}
-
-pub fn cut_off(text: &str) -> String {
-    text[..text.floor_char_boundary(TEXT_LIMIT)].to_owned()
 }
 
 pub fn protocol_version(version: Version) -> Option<&'static str> {

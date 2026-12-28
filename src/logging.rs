@@ -40,6 +40,10 @@ const LIBRARY_TARGETS: [&str; 4] = [
     "opentelemetry_sdk",
 ];
 
+/// The target of Axum's lines about a request that an extractor rejected. They are at `TRACE` and
+/// quote what was rejected, such as a segment of the path, so they are hidden at every level.
+const REJECTION_TARGET: &str = "axum::rejection";
+
 /// Logs everything up to `level`, from the service and its libraries, as flat JSON to `writer`.
 /// Gives spans to `tracer`, if there is one.
 ///
@@ -109,8 +113,10 @@ where
             level
         };
         // Not by prefix, which an application's own target can share.
-        let from_library = metadata.is_event() && LIBRARY_TARGETS.contains(&metadata.target());
-        !from_library && *metadata.level() <= least_severe
+        let target = metadata.target();
+        let hidden = metadata.is_event()
+            && (LIBRARY_TARGETS.contains(&target) || target == REJECTION_TARGET);
+        !hidden && *metadata.level() <= least_severe
     })
     .with_max_level_hint(level.max(span_level));
 
