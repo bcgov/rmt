@@ -664,7 +664,7 @@ A request for it is like any other: it has an `INFO` [request line](#request-lin
 | Operation ID | The name of the handler's function. **Renaming a handler changes generated clients.** |
 | Response headers | Every described response has `X-Request-ID` and `X-Correlation-ID` |
 | Request header | Every operation has the optional `X-Correlation-ID`, limited to the [values that are accepted](#request-and-correlation-ids). An invalid one is replaced and does not fail the request. |
-| Shared errors | Every operation has 500 and 503, and one with a request body also has 413. A handler that declares one of these itself keeps its declaration. |
+| Shared errors | Every operation has 500 and 503, and one with a request body also has 413. A handler that declares one of these itself keeps its declaration. Another operation also answers 413 to a request that declares a body over the [limit](#request-body-limit), which the description leaves out. |
 | Error format | One schema, `Problem`, for the [error response](#error-responses), with content type `application/problem+json` |
 
 ### Describe a new endpoint
@@ -692,13 +692,18 @@ A request for it is like any other: it has an `INFO` [request line](#request-lin
    ```
 
 2. Register it in `endpoints()` in `src/main.rs`, with `.routes(utoipa_axum::routes!(stock))`.
-3. Test each of its responses with `send_described`, the helper in the tests of `src/main.rs`.
+3. Test each of its responses with `send_described`, the helper in the tests of `src/main.rs`. It takes the request to send, and the path as `#[utoipa::path]` has it:
+
+   ```rust
+   let request = request("GET", "/stock/42");
+   send_described(router(), "/stock/{id}", request).await;
+   ```
 
 - **Clients read the `///` comments** of handlers, types and fields. The first paragraph of a handler's comment is its summary, and the rest its description. Put notes for developers in `//` comments.
-- **Declare every response of the handler**, with the content type exactly as it is sent. Leave out the [shared errors and headers](#api-description), which are added. A handler that [calls an upstream](#when-a-call-fails) declares its 502 and 504, and one with an extractor declares the plain-text rejections, such as the 400 above.
+- **Declare every response of the handler**, with the content type exactly as it is sent. Declare each one inline, not by reference, or the service panics at startup. Leave out the [shared errors and headers](#api-description), which are added. A handler that [calls an upstream](#when-a-call-fails) declares its 502 and 504, and one with an extractor declares the plain-text rejections, such as the 400 above.
 - **Declare a `request_body`** if the handler reads one. Otherwise the description has neither the body nor the 413.
 - **Use types for bodies** that derive `ToSchema`, and `Serialize` for those that the service sends. Mark an `Option` field that is left out when empty with `#[schema(nullable = false)]`.
-- A module of routes of its own starts from `api_description::router()`. `OpenApiRouter::new()` would put utoipa-axum's own title and licence in the description.
+- `endpoints()` starts from `api_description::router()`. Starting from `OpenApiRouter::new()` instead would put utoipa-axum's own title and licence in the description.
 
 ### What the checks cannot catch
 

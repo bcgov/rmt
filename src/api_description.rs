@@ -32,7 +32,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> OpenApiRouter<S> {
     clippy::disallowed_methods,
     reason = "the description does not describe itself"
 )]
-pub fn serve<S: Clone + Send + Sync + 'static>(endpoints: OpenApiRouter<S>) -> Router<S> {
+pub fn into_router<S: Clone + Send + Sync + 'static>(endpoints: OpenApiRouter<S>) -> Router<S> {
     let (routes, mut description) = endpoints.split_for_parts();
     add_shared_parts(&mut description);
     let json = serde_json::to_vec(&description).expect("the API description should be JSON");

@@ -198,7 +198,7 @@ fn router(
 }
 
 fn routes(stopping: Stopping) -> Router {
-    api_description::serve(endpoints()).with_state(stopping)
+    api_description::into_router(endpoints()).with_state(stopping)
 }
 
 /// The service's own endpoints. Register each one here, so that the API description has it.
@@ -322,6 +322,7 @@ mod tests {
     };
     use tower::ServiceExt;
     use tracing::{Instrument, Level, Subscriber, subscriber::DefaultGuard};
+    use utoipa_axum::router::OpenApiRouter;
     use uuid::{Uuid, Variant, Version};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4649,28 +4650,20 @@ mod tests {
 
         let description = description(router()).await;
 
-        let paths = description["paths"].as_object().unwrap();
-        let operations: Vec<_> = paths
-            .iter()
-            .flat_map(|(path, item)| {
-                let item = item.as_object().unwrap().iter();
-                item.map(move |(method, operation)| {
-                    (
-                        path.as_str(),
-                        method.as_str(),
-                        operation["operationId"].as_str().unwrap(),
-                        operation["tags"].clone(),
-                    )
-                })
+        let operations: Vec<_> = operations(&description)
+            .into_iter()
+            .map(|(name, operation)| {
+                let id = operation["operationId"].as_str().unwrap();
+                (name, id.to_owned(), operation["tags"].clone())
             })
             .collect();
         let health = serde_json::json!(["Health checks"]);
         assert_eq!(
             operations,
             [
-                ("/", "get", "greet", Value::Null),
-                ("/livez", "get", "livez", health.clone()),
-                ("/readyz", "get", "readyz", health),
+                ("get /".to_owned(), "greet".to_owned(), Value::Null),
+                ("get /livez".to_owned(), "livez".to_owned(), health.clone()),
+                ("get /readyz".to_owned(), "readyz".to_owned(), health),
             ]
         );
     }
@@ -4726,7 +4719,12 @@ mod tests {
         post,
         path = "/test/echo",
         request_body = String,
-        responses((status = 200, description = "The body", body = String)),
+        responses((
+            status = 200,
+            description = "The body",
+            body = String,
+            content_type = "text/plain; charset=utf-8",
+        )),
     )]
     async fn echo(body: String) -> String {
         body
@@ -4735,7 +4733,8 @@ mod tests {
     /// Has a 404 of its own.
     #[utoipa::path(
         get,
-        path = "/test/order",
+        path = "/test/orders/{id}",
+        params(("id" = u32, Path, description = "The order's number")),
         responses((
             status = 404,
             description = "There is no such order",
@@ -4747,20 +4746,21 @@ mod tests {
         Error::NotFound { detail: None }
     }
 
-    /// The description of the real endpoints and of test-only ones, which have what they lack.
-    async fn description_with_test_endpoints() -> Value {
-        let endpoints = endpoints()
+    /// The real endpoints and test-only ones, which have what the real ones lack.
+    fn endpoints_with_test_ones() -> OpenApiRouter<Stopping> {
+        endpoints()
             .routes(utoipa_axum::routes!(echo))
-            .routes(utoipa_axum::routes!(find_order));
-        let routes = api_description::serve(endpoints).with_state(Stopping::default());
-        description(with_middleware(
-            LONG,
-            LARGE,
-            Stopping::default(),
-            None,
-            routes,
-        ))
-        .await
+            .routes(utoipa_axum::routes!(find_order))
+    }
+
+    /// These endpoints and their description, behind the real middleware.
+    fn router_of(endpoints: OpenApiRouter<Stopping>, request_body_limit: usize) -> Router {
+        let routes = api_description::into_router(endpoints).with_state(Stopping::default());
+        with_middleware(LONG, request_body_limit, Stopping::default(), None, routes)
+    }
+
+    async fn description_with_test_endpoints() -> Value {
+        description(router_of(endpoints_with_test_ones(), LARGE)).await
     }
 
     /// Every described operation, such as `get /livez`.
@@ -4801,10 +4801,10 @@ mod tests {
 
         for (name, operation) in operations(&description) {
             let parameters = operation["parameters"].as_array().unwrap();
-            assert_eq!(parameters.len(), 1, "{name}: {parameters:?}");
-            let parameter = &parameters[0];
+            let headers: Vec<_> = parameters.iter().filter(|p| p["in"] == "header").collect();
+            assert_eq!(headers.len(), 1, "{name}: {parameters:?}");
+            let parameter = headers[0];
             assert_eq!(parameter["name"], "X-Correlation-ID", "{name}");
-            assert_eq!(parameter["in"], "header", "{name}");
             assert_eq!(parameter["required"], false, "{name}");
             // The values that ADR 0002 accepts.
             assert_eq!(
@@ -4864,24 +4864,28 @@ mod tests {
 
         let paths = &description["paths"];
         let shutting_down = &paths["/readyz"]["get"]["responses"]["503"];
-        assert_eq!(shutting_down["description"], "The service is shutting down");
-        let not_found = &paths["/test/order"]["get"]["responses"]["404"];
+        assert_eq!(
+            shutting_down["description"],
+            "The service is shutting down, or the request took too long"
+        );
+        let not_found = &paths["/test/orders/{id}"]["get"]["responses"]["404"];
         assert_eq!(not_found["description"], "There is no such order");
     }
 
     /// Sends the request, and checks that the router describes the status and content type of the
-    /// response for that operation.
-    async fn send_described(router: Router, method: &str, path: &str) -> Response<Body> {
+    /// response. `route` is the path as the description has it, such as `/orders/{id}`.
+    async fn send_described(router: Router, route: &str, request: Request<Body>) -> Response<Body> {
+        let method = request.method().clone();
         let description = description(router.clone()).await;
-        let response = send(router, request(method, path)).await;
+        let response = send(router, request).await;
 
-        let operation = &description["paths"][path][method.to_lowercase()];
-        assert!(operation.is_object(), "no operation {method} {path}");
+        let operation = &description["paths"][route][method.as_str().to_lowercase()];
+        assert!(operation.is_object(), "no operation {method} {route}");
         let status = response.status();
         let described = &operation["responses"][status.as_str()];
         assert!(
             described.is_object(),
-            "{method} {path} does not describe the status {}",
+            "{method} {route} does not describe the status {}",
             status.as_u16()
         );
         match response.headers().get(header::CONTENT_TYPE) {
@@ -4889,15 +4893,32 @@ mod tests {
                 let content_type = content_type.to_str().unwrap();
                 assert!(
                     described["content"].get(content_type).is_some(),
-                    "{method} {path} {status} does not describe the content type {content_type}"
+                    "{method} {route} {status} does not describe the content type {content_type}"
                 );
             }
             None => assert!(
                 described.get("content").is_none(),
-                "{method} {path} {status} describes a body, but the response has no content type"
+                "{method} {route} {status} describes a body, but the response has no content type"
             ),
         }
         response
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_with_a_path_parameter_or_a_body_can_be_checked() {
+        let _logs = Logs::capture(Level::INFO);
+        let router = || router_of(endpoints_with_test_ones(), 4);
+        let echo = |body: &'static str| Request::post("/test/echo").body(Body::from(body)).unwrap();
+
+        for (route, request, status) in [
+            ("/test/orders/{id}", request("GET", "/test/orders/7"), 404),
+            ("/test/echo", echo("tea"), 200),
+            ("/test/echo", echo("coffee"), 413),
+        ] {
+            let response = send_described(router(), route, request).await;
+
+            assert_eq!(response.status(), status, "{route}");
+        }
     }
 
     #[tokio::test]
@@ -4910,7 +4931,7 @@ mod tests {
             (router(), "/readyz", 200),
             (stopping_router(LONG), "/readyz", 503),
         ] {
-            let response = send_described(router, "GET", path).await;
+            let response = send_described(router, path, request("GET", path)).await;
 
             assert_eq!(response.status(), status, "{path}");
         }
@@ -4936,8 +4957,7 @@ mod tests {
         let endpoints = endpoints()
             .routes(utoipa_axum::routes!(teapot))
             .routes(utoipa_axum::routes!(mislabelled));
-        let routes = api_description::serve(endpoints).with_state(Stopping::default());
-        with_middleware(LONG, LARGE, Stopping::default(), None, routes)
+        router_of(endpoints, LARGE)
     }
 
     #[tokio::test]
@@ -4945,7 +4965,8 @@ mod tests {
     async fn an_undescribed_status_fails_the_check() {
         let _logs = Logs::capture(Level::INFO);
 
-        send_described(router_with_wrong_descriptions(), "GET", "/test/teapot").await;
+        let request = request("GET", "/test/teapot");
+        send_described(router_with_wrong_descriptions(), "/test/teapot", request).await;
     }
 
     #[tokio::test]
@@ -4953,6 +4974,12 @@ mod tests {
     async fn an_undescribed_content_type_fails_the_check() {
         let _logs = Logs::capture(Level::INFO);
 
-        send_described(router_with_wrong_descriptions(), "GET", "/test/mislabelled").await;
+        let request = request("GET", "/test/mislabelled");
+        send_described(
+            router_with_wrong_descriptions(),
+            "/test/mislabelled",
+            request,
+        )
+        .await;
     }
 }

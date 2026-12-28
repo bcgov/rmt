@@ -23,7 +23,7 @@ const TAG: &str = "Health checks";
 
 /// The answer of a successful health check.
 #[derive(Serialize, ToSchema)]
-pub struct Health {
+pub struct HealthCheck {
     /// Always `ok`.
     status: &'static str,
 }
@@ -41,7 +41,7 @@ pub fn is_check(route: &str) -> bool {
     get,
     path = LIVEZ,
     tag = TAG,
-    responses((status = 200, description = "The service can answer requests", body = Health)),
+    responses((status = 200, description = "The service can answer requests", body = HealthCheck)),
 )]
 pub async fn livez() -> Response {
     ok()
@@ -55,8 +55,8 @@ pub async fn livez() -> Response {
     path = READYZ,
     tag = TAG,
     responses(
-        (status = 200, description = "Ready for new traffic", body = Health),
-        (status = 503, description = "The service is shutting down", body = Problem, content_type = PROBLEM_JSON),
+        (status = 200, description = "Ready for new traffic", body = HealthCheck),
+        (status = 503, description = "The service is shutting down, or the request took too long", body = Problem, content_type = PROBLEM_JSON),
     ),
 )]
 pub async fn readyz(State(stopping): State<Stopping>) -> Response {
@@ -71,7 +71,8 @@ fn ok() -> Response {
         // Platforms call these every few seconds.
         Extension(Quiet),
         [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_string(&Health { status: "ok" }).expect("the health body should be JSON"),
+        serde_json::to_string(&HealthCheck { status: "ok" })
+            .expect("the health body should be JSON"),
     )
         .into_response()
 }

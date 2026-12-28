@@ -2,7 +2,7 @@
 
 The service describes its HTTP API in OpenAPI 3.1 at `GET /openapi.json`. The [API description](../../GLOSSARY.md) is generated from the code with utoipa and utoipa-axum: endpoints are registered together with their descriptions, the bodies that the service writes are types that produce both the JSON and its schema, and what every endpoint shares, such as the error format and the ID headers, is added in one place.
 
-A description that is written apart from the code drifts from it: in `dataOps`, nothing checks the OpenAPI file against the controllers, and the two differ. Here, a route cannot be added without its description unless a lint is turned off, and tests fail when a response has a status or content type that is not described.
+A description that is written apart from the code drifts from it: in `dataOps`, nothing checks the OpenAPI file against the controllers, and the two differ. Here, `make lint` rejects the usual ways of adding a route without its description, and tests fail when a response has a status or content type that is not described.
 
 ## Considered Options
 
