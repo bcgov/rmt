@@ -1174,8 +1174,8 @@ mod tests {
         let unavailable = ResponseTemplate::new(503);
         let upstream = upstream_in_turn(unavailable, ResponseTemplate::new(200)).await;
         let answering = format!("http://{}/upstream-marker", upstream.address());
-        // Nothing listens there, and no other test can take the port.
-        let refusing = "http://127.0.0.1:1/upstream-marker".to_owned();
+        let closing = raw_upstream("", Then::Close).await;
+        let failing = format!("http://{closing}/upstream-marker");
 
         for (method, path, status) in [
             ("GET", "/path-marker", 404),
@@ -1186,7 +1186,7 @@ mod tests {
             let response = send(router_with_test_routes(), request(method, path)).await;
             assert_eq!(response.status(), status, "{method} {path}");
         }
-        for (url, status) in [(answering, 200), (refusing, 502)] {
+        for (url, status) in [(answering, 200), (failing, 502)] {
             let router = router_calling(Client::new(Limits::default(), None), &url);
             let response = send(router, request("GET", "/any")).await;
             assert_eq!(response.status(), status, "{url}");
