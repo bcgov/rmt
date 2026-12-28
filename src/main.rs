@@ -865,6 +865,17 @@ mod tests {
             .unwrap()
     }
 
+    /// The duration on a request line, checked to have decimals, so that a fast request is not 0.
+    fn duration_ms(line: &Value) -> f64 {
+        let number = &line["duration_ms"];
+        assert!(number.is_f64(), "{line}");
+        let duration = number.as_f64().unwrap();
+        assert!(duration > 0.0, "{line}");
+        let decimals = number.to_string().split_once('.').unwrap().1.len();
+        assert!(decimals <= 3, "{line}");
+        duration
+    }
+
     fn header<'a>(response: &'a Response<Body>, name: &str) -> &'a str {
         let values: Vec<_> = response.headers().get_all(name).iter().collect();
         assert_eq!(values.len(), 1, "{name}: {values:?}");
@@ -935,13 +946,15 @@ mod tests {
             let line = logs.take_one();
             assert_eq!(response.status(), status);
             assert_eq!(line["level"], level, "{line}");
-            assert_eq!(line["message"], "request");
-            assert_eq!(line["method"], logged_method, "{line}");
+            assert_eq!(line["message"], "http request");
+            assert_eq!(line["http_request_method"], logged_method, "{line}");
             // Absent, not null, if no route matches.
             assert_eq!(line.get("http_route"), route.map(Value::from).as_ref());
-            assert!(line.get("path").is_none(), "{line}");
-            assert_eq!(line["status"], status);
-            assert!(line["duration_ms"].is_u64(), "{line}");
+            for replaced in ["path", "method", "status"] {
+                assert!(line.get(replaced).is_none(), "{line}");
+            }
+            assert_eq!(line["http_response_status_code"], status);
+            duration_ms(&line);
         }
     }
 
@@ -955,11 +968,11 @@ mod tests {
                 let line = logs.take_one();
                 assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
                 assert_eq!(line["level"], "DEBUG", "{line}");
-                assert_eq!(line["message"], "request");
-                assert_eq!(line["method"], method);
+                assert_eq!(line["message"], "http request");
+                assert_eq!(line["http_request_method"], method);
                 assert_eq!(line["http_route"], path);
-                assert_eq!(line["status"], 200);
-                assert!(line["duration_ms"].is_u64(), "{line}");
+                assert_eq!(line["http_response_status_code"], 200);
+                duration_ms(&line);
                 drop(logs);
 
                 let logs = Logs::capture(Level::INFO);
@@ -979,7 +992,7 @@ mod tests {
             send(router_with_test_routes(), request).await;
 
             let line = logs.take_one();
-            assert_eq!(line["status"], status);
+            assert_eq!(line["http_response_status_code"], status);
             assert_eq!(line["level"], level, "{line}");
         }
     }
@@ -1004,9 +1017,9 @@ mod tests {
         let ready = send(stopping_router(LONG), request("GET", "/readyz")).await;
         let line = logs.take_one();
         assert_eq!(line["level"], "INFO", "{line}");
-        assert_eq!(line["message"], "request");
+        assert_eq!(line["message"], "http request");
         assert_eq!(line["http_route"], "/readyz");
-        assert_eq!(line["status"], 503);
+        assert_eq!(line["http_response_status_code"], 503);
         assert!(line.get("error").is_none(), "{line}");
         let body = error_body(ready, 503, "Service Unavailable").await;
         assert_eq!(body["detail"], "the service is shutting down");
@@ -1026,7 +1039,7 @@ mod tests {
 
             let lines = logs.take();
             let line = lines.last().unwrap();
-            assert_eq!(line["status"], status, "{line}");
+            assert_eq!(line["http_response_status_code"], status, "{line}");
             assert_eq!(line["level"], "ERROR", "{line}");
         }
     }
@@ -1072,7 +1085,7 @@ mod tests {
             let line = logs.take_one();
             assert_eq!(line["level"], "INFO", "{line}");
             assert_eq!(line["http_route"], path);
-            assert_eq!(line["status"], 405);
+            assert_eq!(line["http_response_status_code"], 405);
             assert_eq!(header(&response, "allow"), "GET,HEAD");
             error_body(response, 405, "Method Not Allowed").await;
         }
@@ -1085,8 +1098,8 @@ mod tests {
         send(router_with_test_routes(), request("GET", "/slow")).await;
 
         let line = logs.take_one();
-        let duration = line["duration_ms"].as_u64().unwrap();
-        assert!((20..10_000).contains(&duration), "{line}");
+        let duration = duration_ms(&line);
+        assert!((20.0..10_000.0).contains(&duration), "{line}");
     }
 
     #[test]
@@ -1153,7 +1166,7 @@ mod tests {
                 assert_eq!(response.status(), status, "{path}");
                 let lines = logs.take();
                 let logged = level >= Level::INFO || status == 500;
-                let request_line = lines.iter().find(|line| line["message"] == "request");
+                let request_line = lines.iter().find(|line| line["message"] == "http request");
                 assert_eq!(request_line.is_some(), logged, "{level} {path}: {lines:?}");
                 if let Some(line) = request_line {
                     let route = (path != "/unknown").then(|| Value::from(path));
@@ -1198,7 +1211,7 @@ mod tests {
         }
         // Otherwise no line of a library would be checked.
         let from_library =
-            |line: &Value| line["target"].as_str().unwrap().starts_with("hyper_util");
+            |line: &Value| line["logger"].as_str().unwrap().starts_with("hyper_util");
         assert!(lines.iter().any(from_library), "{lines:?}");
         let spans = spans.take();
         assert!(!client_spans(&spans).is_empty());
@@ -1223,11 +1236,11 @@ mod tests {
         assert_eq!(lines[0]["message"], "waiting");
         let line = &lines[1];
         assert_eq!(line["level"], "WARN");
-        assert_eq!(line["message"], "request");
-        assert_eq!(line["method"], "GET");
+        assert_eq!(line["message"], "http request");
+        assert_eq!(line["http_request_method"], "GET");
         assert_eq!(line["http_route"], "/never");
-        assert!(line["duration_ms"].is_u64(), "{line}");
-        assert!(line.get("status").is_none(), "{line}");
+        duration_ms(line);
+        assert!(line.get("http_response_status_code").is_none(), "{line}");
         for line in &lines {
             assert_generated(line["request_id"].as_str().unwrap());
             assert_generated(line["correlation_id"].as_str().unwrap());
@@ -1910,7 +1923,9 @@ mod tests {
             let id = header(&response, "x-correlation-id");
             assert_generated(id);
             let lines = logs.take();
-            let requests = lines.iter().filter(|line| line["message"] == "request");
+            let requests = lines
+                .iter()
+                .filter(|line| line["message"] == "http request");
             assert_eq!(requests.count(), 1, "{lines:?}");
             for line in lines {
                 assert_eq!(line["correlation_id"], id);
@@ -1979,7 +1994,7 @@ mod tests {
             let response = send(router_with_test_routes(), request).await;
 
             let line = logs.take_one();
-            assert_eq!(line["status"], status);
+            assert_eq!(line["http_response_status_code"], status);
             assert!(line.get("error").is_none(), "{line}");
             let body = error_body(response, status, title).await;
             assert_eq!(field_names(&body), ["request_id", "status", "title"]);
@@ -2076,8 +2091,8 @@ mod tests {
 
             let line = logs.take_one();
             assert_eq!(line["level"], "ERROR");
-            assert_eq!(line["message"], "request");
-            assert_eq!(line["status"], 500);
+            assert_eq!(line["message"], "http request");
+            assert_eq!(line["http_response_status_code"], 500);
             assert_eq!(line["error"], causes);
             let body = error_body(response, 500, "Internal Server Error").await;
             assert_eq!(field_names(&body), ["request_id", "status", "title"]);
@@ -2105,11 +2120,11 @@ mod tests {
 
             let line = logs.take_one();
             assert_eq!(line["level"], "ERROR");
-            assert_eq!(line["message"], "request");
+            assert_eq!(line["message"], "http request");
             assert_eq!(line["http_route"], path);
-            assert_eq!(line["status"], 503);
+            assert_eq!(line["http_response_status_code"], 503);
             assert_eq!(line["error"], "the request timed out");
-            assert!(line["duration_ms"].as_u64().unwrap() >= 50, "{line}");
+            assert!(duration_ms(&line) >= 50.0, "{line}");
             assert_eq!(line["request_id"], header(&response, "x-request-id"));
             let body = error_body(response, 503, "Service Unavailable").await;
             assert_eq!(field_names(&body), ["request_id", "status", "title"]);
@@ -2146,8 +2161,8 @@ mod tests {
     async fn assert_body_too_large(response: Response<Body>, logs: &Logs) {
         let line = logs.take_one();
         assert_eq!(line["level"], "INFO");
-        assert_eq!(line["message"], "request");
-        assert_eq!(line["status"], 413);
+        assert_eq!(line["message"], "http request");
+        assert_eq!(line["http_response_status_code"], 413);
         assert!(line.get("error").is_none(), "{line}");
         assert_eq!(line["request_id"], header(&response, "x-request-id"));
         let body = error_body(response, 413, "Payload Too Large").await;
@@ -2634,9 +2649,9 @@ mod tests {
             assert_eq!(lines[1]["connections"], 2);
             for line in &lines[2..] {
                 assert_eq!(line["level"], "WARN");
-                assert_eq!(line["message"], "request");
+                assert_eq!(line["message"], "http request");
                 assert_eq!(line["http_route"], "/never");
-                assert!(line.get("status").is_none(), "{line}");
+                assert!(line.get("http_response_status_code").is_none(), "{line}");
             }
         }
     }
@@ -2770,7 +2785,10 @@ mod tests {
         assert_eq!(lines[0]["signal"], "SIGINT");
         assert_eq!(lines[0]["connections"], 1);
         assert_eq!(lines[1]["http_route"], "/never");
-        assert!(lines[1].get("status").is_none(), "{lines:?}");
+        assert!(
+            lines[1].get("http_response_status_code").is_none(),
+            "{lines:?}"
+        );
     }
 
     /// How late an exit can be, with time for scheduling. Less than any wait worth finding.
@@ -2931,9 +2949,9 @@ mod tests {
         assert_eq!(lines[0]["message"], "panic");
         assert_eq!(lines[0]["error"], "secret-order 42 is broken");
         assert_location(&lines[0]);
-        assert_eq!(lines[1]["message"], "request");
+        assert_eq!(lines[1]["message"], "http request");
         assert_eq!(lines[1]["http_route"], "/panic");
-        assert_eq!(lines[1]["status"], 500);
+        assert_eq!(lines[1]["http_response_status_code"], 500);
         assert_eq!(lines[1]["error"], "the handler panicked");
         for line in &lines {
             assert_eq!(line["level"], "ERROR");
@@ -3970,7 +3988,7 @@ mod tests {
             assert_eq!(line["upstream"], upstream.address().to_string());
             let attempts = upstream.received_requests().await.unwrap().len();
             assert_eq!(line["attempts"], attempts);
-            assert_eq!(line["status"], status);
+            assert_eq!(line["http_response_status_code"], status);
             assert_eq!(line.get("error"), None, "{line}");
             assert_eq!(line["request_id"], header(&response, "x-request-id"));
         }
@@ -3988,7 +4006,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["upstream"], refused.to_string());
         assert_eq!(lines[0]["attempts"], 3);
-        assert_eq!(lines[0].get("status"), None);
+        assert_eq!(lines[0].get("http_response_status_code"), None);
         let error = lines[0]["error"].as_str().unwrap();
         assert!(error.contains("Connection refused"), "{error}");
     }
@@ -4121,10 +4139,10 @@ mod tests {
         }
         let line = lines
             .iter()
-            .find(|line| line["message"] == "request")
+            .find(|line| line["message"] == "http request")
             .unwrap();
         let error = line["error"].as_str().unwrap_or_default();
-        assert_eq!(line["status"], status, "{line}");
+        assert_eq!(line["http_response_status_code"], status, "{line}");
         assert_eq!(line["level"], "ERROR", "{line}");
         assert!(error.contains(cause), "{cause:?} is not in {line}");
         let body = error_body(response, status, title).await;

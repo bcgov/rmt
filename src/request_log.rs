@@ -131,19 +131,38 @@ impl Drop for RequestLine {
             error,
             ..
         } = self;
-        // Left out of the line if no route matched.
+        // Named as the fields of the line are. Those that are `None` are left out of it.
+        let http_request_method = *method;
         let http_route = route.as_ref().map(MatchedPath::as_str);
-        let duration_ms = duration.as_millis() as u64;
-        let status = self.status.map(|status| status.as_u16());
-        match status {
-            None => tracing::warn!(method, http_route, duration_ms, "request"),
-            Some(500..=599) if !self.expected => {
-                tracing::error!(method, http_route, status, duration_ms, error, "request")
+        // In milliseconds with three decimals, so that a fast request is not 0.
+        let duration_ms = duration.as_micros() as f64 / 1000.0;
+        let http_response_status_code = self.status.map(|status| status.as_u16());
+        match http_response_status_code {
+            None => {
+                tracing::warn!(http_request_method, http_route, duration_ms, "http request")
             }
-            Some(..=399) if self.quiet => {
-                tracing::debug!(method, http_route, status, duration_ms, "request")
-            }
-            Some(_) => tracing::info!(method, http_route, status, duration_ms, "request"),
+            Some(500..=599) if !self.expected => tracing::error!(
+                http_request_method,
+                http_route,
+                http_response_status_code,
+                duration_ms,
+                error,
+                "http request"
+            ),
+            Some(..=399) if self.quiet => tracing::debug!(
+                http_request_method,
+                http_route,
+                http_response_status_code,
+                duration_ms,
+                "http request"
+            ),
+            Some(_) => tracing::info!(
+                http_request_method,
+                http_route,
+                http_response_status_code,
+                duration_ms,
+                "http request"
+            ),
         }
     }
 }
