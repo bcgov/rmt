@@ -323,7 +323,7 @@ Keep every other field as an attribute with its own name. That includes `duratio
 
 No request waits for stdout. Every line goes into a queue, which a thread of its own writes. So the service keeps serving, and answers its [health checks](#health-checks), even if whatever reads stdout stops, such as a stalled log collector.
 
-Up to 4 MiB of lines can wait, over 10,000 request lines. When the queue is full, the newest lines are dropped, until those that wait have been written. A `log lines dropped` line then follows them, with the number in `count`. So the lines from the start of a stall are kept, in order.
+Up to 4 MiB of lines can wait, about 9,000 request lines or more. When the queue is full, the newest lines are dropped, until those that wait have been written. A `log lines dropped` line then follows them, with the number in `count`. So the lines from the start of a stall are kept, in order.
 
 Lines are lost:
 
@@ -414,7 +414,7 @@ Nothing is redacted, so sensitive data can still reach the logs or traces in the
 |---|---|---|
 | The text of an error or a panic can hold the input of a library, and `error` has it as it is | Without the cause, most failures cannot be diagnosed, and automatic redaction is unreliable | Replace an error whose input may be secret, as shown above |
 | A caller can put a personal number, such as a tax number, in a [correlation ID](#request-and-correlation-ids), which is logged and traced | The ID exists to follow a caller's operation through the services | Agree with callers what it holds, or replace it at a proxy |
-| Any client can send a [`traceparent`](#trace-context), and so choose the trace ID that is logged, or keep its request out of the traces | A trace has to continue from the services that call this one | Remove the trace context headers at a proxy if your clients are not trusted |
+| Any client can send a [`traceparent`](#trace-context), and so choose the trace ID that is logged, or keep its request out of the traces. With it, a `tracestate` of the client's own text reaches the collector | A trace has to continue from the services that call this one | Remove the trace context headers at a proxy if your clients are not trusted |
 
 ## Telemetry
 
