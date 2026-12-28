@@ -26,9 +26,16 @@ test:
 	cargo test --locked
 
 # The generator is an ignored test, so that the service needs no option for it. `make test` fails
-# while openapi.json is out of date.
+# while openapi.json is out of date. Cargo succeeds when a name matches no test, so this target
+# also checks that the generator ran.
+OPENAPI_TEST := tests::write_openapi_json
 openapi:
-	cargo test --locked --bins -- --ignored --exact tests::write_openapi_json
+	@out="$$(cargo test --locked --bins -- --ignored --exact $(OPENAPI_TEST))" || { printf '%s\n' "$$out"; exit 1; }; \
+	printf '%s\n' "$$out"; \
+	printf '%s\n' "$$out" | grep -qx 'test $(OPENAPI_TEST) \.\.\. ok' || { \
+		echo "No test named $(OPENAPI_TEST) ran, so openapi.json was not written." >&2; \
+		exit 1; \
+	}
 
 lint:
 	cargo fmt --all -- --check
