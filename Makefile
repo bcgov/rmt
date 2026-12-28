@@ -30,10 +30,10 @@ test:
 # also checks that the generator ran.
 OPENAPI_TEST := tests::write_openapi_json
 openapi:
-	@out="$$(cargo test --locked --bins -- --ignored --exact $(OPENAPI_TEST))" || { printf '%s\n' "$$out"; exit 1; }; \
-	printf '%s\n' "$$out"; \
-	printf '%s\n' "$$out" | grep -qx 'test $(OPENAPI_TEST) \.\.\. ok' || { \
-		echo "No test named $(OPENAPI_TEST) ran, so openapi.json was not written." >&2; \
+	cargo test --locked --bins -- --ignored --exact $(OPENAPI_TEST)
+	@cargo test --locked --quiet --bins -- --ignored --exact $(OPENAPI_TEST) --list | \
+		grep -qx '$(OPENAPI_TEST): test' || { \
+		echo "No ignored test is named $(OPENAPI_TEST), so openapi.json was not written." >&2; \
 		exit 1; \
 	}
 
