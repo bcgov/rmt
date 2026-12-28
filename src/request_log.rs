@@ -20,6 +20,12 @@ use crate::{
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
 
+/// The longest correlation ID that is accepted from a caller.
+pub const CORRELATION_ID_MAX_LENGTH: usize = 128;
+/// The characters that a caller's correlation ID can have, as a regular expression for the API
+/// description. Keep it in step with [`accepted_correlation_id`].
+pub const CORRELATION_ID_PATTERN: &str = "^[A-Za-z0-9._-]+$";
+
 /// Add it to a response as an [`axum::Extension`] to log its request line at `DEBUG` instead of
 /// `INFO`. For routes that are called often and tell little, such as health checks. An error
 /// status keeps its level.
@@ -75,7 +81,7 @@ fn generate_id() -> String {
 /// The caller's correlation ID, if it sent exactly one and it is safe to log.
 fn accepted_correlation_id(headers: &HeaderMap) -> Option<String> {
     let value = single_value(headers, X_CORRELATION_ID)?.to_str().ok()?;
-    let valid = (1..=128).contains(&value.len())
+    let valid = (1..=CORRELATION_ID_MAX_LENGTH).contains(&value.len())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));

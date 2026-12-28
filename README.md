@@ -619,7 +619,7 @@ Unknown paths, wrong methods, handlers that return an `Error`, panic or [time ou
 
 There is no `type`, which the RFC defines as `about:blank`. Add one when clients must tell apart two errors with the same status. The correlation ID is only in the `X-Correlation-ID` header. A 405 also has an `Allow` header.
 
-To fail a request, return `Error` from the handler:
+To fail a request, return `Error` from the handler, and [declare its status](#describe-a-new-endpoint):
 
 | Variant | Status | Use |
 |---|---|---|
@@ -647,6 +647,75 @@ These error responses are sent unchanged:
 - A response that already has a body, including the plain text of an Axum extractor that rejects its input, such as invalid UTF-8. The exception is an extractor that passes the [body limit](#request-body-limit), which gets the standard 413. A streamed body of unknown length counts as one, even if it turns out to be empty.
 - A status without a standard phrase, such as 499, because it has no `title`.
 - The bare 4xx for a [malformed HTTP request](#request-lines), which never reaches the service.
+
+## API description
+
+`GET /openapi.json` returns the [API description](GLOSSARY.md) in [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0.html), with content type `application/json`. It is generated from the code: see [ADR 0007](docs/adr/0007-generate-api-description-from-code.md).
+
+**Anyone who can reach the service can read it.** It is always on and has no setting, so block the path at a proxy if your API is not public. There is no documentation page, such as Swagger UI: open the description in a viewer of your own.
+
+A request for it is like any other: it has an `INFO` [request line](#request-lines), a [span](#traces) and a [measurement](#metrics).
+
+| Part | Contract |
+|---|---|
+| Endpoints | Every endpoint of the service: `/`, and the [health checks](#health-checks) under the tag `Health checks`. The description does not describe itself, unknown paths or wrong methods. |
+| `HEAD` | Every `GET` endpoint is also described for `HEAD`, which gets the same status and headers without a body, so its responses describe no content. No handler declares it. |
+| Title and version | The Cargo package's name and version |
+| Contact, licence and servers | Absent, because they depend on the service and where it runs |
+| Operation ID | The name of the handler's function, followed by `_head` for `HEAD`. **Renaming a handler changes generated clients.** |
+| Response headers | Every described response has `X-Request-ID` and `X-Correlation-ID` |
+| Request header | Every operation has the optional `X-Correlation-ID`, limited to the [values that are accepted](#request-and-correlation-ids). An invalid one is replaced and does not fail the request. |
+| Shared errors | Every operation has 500 and 503, and one with a request body also has 413. A handler that declares one of these itself keeps its declaration. Another operation also answers 413 to a request that declares a body over the [limit](#request-body-limit), which the description leaves out. |
+| Error format | One schema, `Problem`, for the [error response](#error-responses), with content type `application/problem+json` |
+
+### Describe a new endpoint
+
+1. Describe the handler with `#[utoipa::path]`:
+
+   ```rust
+   /// The stock of a product.
+   ///
+   /// How many units can be ordered now.
+   // A note for developers, which clients do not see.
+   #[utoipa::path(
+       get,
+       path = "/stock/{id}",
+       params(("id" = u32, Path, description = "The product's number")),
+       responses(
+           (status = 200, description = "The units in stock", body = String, content_type = "text/plain; charset=utf-8"),
+           (status = 400, description = "The number is not valid", body = String, content_type = "text/plain; charset=utf-8"),
+           (status = 404, description = "There is no such product", body = Problem, content_type = PROBLEM_JSON),
+       ),
+   )]
+   async fn stock(Path(id): Path<u32>) -> Result<String, Error> {
+       // ...
+   }
+   ```
+
+2. Register it in `endpoints()` in `src/main.rs`, with `.routes(utoipa_axum::routes!(stock))`.
+3. Test each of its responses with `send_described`, the helper in the tests of `src/main.rs`. It takes the request to send, and the path as `#[utoipa::path]` has it:
+
+   ```rust
+   let request = request("GET", "/stock/42");
+   send_described(router(), "/stock/{id}", request).await;
+   ```
+
+- **Clients read the `///` comments** of handlers, types and fields. The first paragraph of a handler's comment is its summary, and the rest its description. Put notes for developers in `//` comments.
+- **Declare every response of the handler**, with the content type exactly as it is sent. Declare each one inline, not by reference, or the service panics at startup. Leave out the [shared errors and headers](#api-description), which are added. A handler that [calls an upstream](#when-a-call-fails) declares its 502 and 504, and one with an extractor declares the plain-text rejections, such as the 400 above.
+- **Declare a `request_body`** if the handler reads one. Otherwise the description has neither the body nor the 413.
+- **Use types for bodies** that derive `ToSchema`, and `Serialize` for those that the service sends. Mark an `Option` field that is left out when empty with `#[schema(nullable = false)]`.
+- `endpoints()` starts from `api_description::router()`. Starting from `OpenApiRouter::new()` instead would put utoipa-axum's own title and licence in the description.
+
+### What the checks cannot catch
+
+`make lint` rejects an endpoint added with a `route`, `route_service` or `nest_service` method, which would leave it out of the description: the list is in `clippy.toml`. `send_described` fails if a response has a status or content type that is not described. Neither catches:
+
+- A status or content type that no test triggers.
+- A body that differs from its declared type, or a missing or wrong header.
+- A request body, parameter or header of the handler that is not declared.
+- A method added to a registered route, such as with `routes!(stock).map(|route| route.post(order))`.
+- A path that a fallback or a middleware answers.
+- Code that turns the lint off.
 
 ## HTTP client
 
@@ -970,6 +1039,11 @@ Implement each milestone independently while preserving existing functionality.
   - Bounded retries
   - Exponential backoff and jitter
   - Circuit breakers where justified
+
+- [ ] **API description**
+  - OpenAPI 3.1 generated from the code, at `GET /openapi.json`
+  - Checks that endpoints and responses are described
+  - `openapi.json` kept in the repository
 
 - [ ] **Releases**
   - Semantic versioning, with a rule for what counts as a breaking change

@@ -28,6 +28,10 @@ _Avoid_: Deadline, which suggests a limit shared across services
 The largest request body, in bytes, that a service accepts.
 _Avoid_: Payload limit, upload limit
 
+**API description**:
+The document that tells clients which requests a service accepts and what it returns.
+_Avoid_: Spec, which also means the plan for a change; Swagger, an old name of the format; schema, which describes one body
+
 **Upstream**:
 Another service that this one calls over HTTP to do its work.
 _Avoid_: Dependency, which also covers databases and code libraries; backend
