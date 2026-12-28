@@ -396,7 +396,7 @@ fn the_request_body_limit_is_read_from_its_variable() {
 }
 
 /// Covers lines from libraries, although none logs one for these requests today. The tests in
-/// `src/main.rs` cover a line from Axum, and a 500, which no route of the program returns.
+/// `src/main.rs` cover lines of libraries, and a 500, which no route of the program returns.
 #[test]
 fn query_headers_and_body_are_not_logged_at_the_most_verbose_level() {
     let body = "body-marker";
@@ -434,6 +434,33 @@ fn query_headers_and_body_are_not_logged_at_the_most_verbose_level() {
         for line in lines {
             assert!(!line.to_string().contains("marker"), "{line}");
         }
+    }
+}
+
+/// The tests in `src/main.rs` cover a route with a parameter, and calls to upstreams, which the
+/// program has neither of.
+#[test]
+fn a_clients_path_and_method_reach_no_log_line_and_no_span() {
+    let collector = Collector::start();
+    let variables = [(ENDPOINT, &*collector.endpoint()), ("LOG_LEVEL", "trace")];
+    let requests = [("GET", "/path-marker"), ("method-marker", "/")].map(|(method, path)| {
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    });
+
+    let (_, lines) = serve_and_stop(&variables, &requests.each_ref().map(String::as_str));
+
+    let request_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line["message"] == "request")
+        .collect();
+    assert_eq!(request_lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        assert!(!line.to_string().contains("marker"), "{line}");
+    }
+    assert_eq!(collector.spans().len(), 2);
+    for export in collector.exports() {
+        let text = String::from_utf8_lossy(&export.body);
+        assert!(!text.contains("marker"), "{text}");
     }
 }
 
@@ -1139,7 +1166,7 @@ fn other_telemetry_and_proxy_variables_have_no_effect() {
 
     let spans = collector.spans();
     assert_eq!(spans.len(), 1);
-    assert_eq!(attribute(&spans[0].attributes, "url.path").unwrap(), "/");
+    assert_eq!(attribute(&spans[0].attributes, "http.route").unwrap(), "/");
     let resource = collector.resource_spans().remove(0).resource.unwrap();
     assert!(!format!("{resource:?}").contains("other"), "{resource:?}");
     let resource = collector.resource_metrics().remove(0).resource.unwrap();
@@ -1196,7 +1223,6 @@ fn query_headers_body_and_client_do_not_reach_the_collector() {
             "http.response.status_code",
             "network.protocol.version",
             "request_id",
-            "url.path",
             "url.scheme",
         ]
     );

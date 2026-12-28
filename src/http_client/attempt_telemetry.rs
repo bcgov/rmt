@@ -1,5 +1,5 @@
 //! The client span and the measurement of one attempt, with the names and attributes of
-//! OpenTelemetry's HTTP conventions.
+//! OpenTelemetry's HTTP conventions. Unlike them, `url.full` has no path.
 
 use std::{mem, time::Instant};
 
@@ -12,13 +12,13 @@ use opentelemetry::{
 use opentelemetry_http::HeaderInjector;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use reqwest::{
-    StatusCode, Url, Version,
+    StatusCode, Version,
     header::{self, HeaderMap},
 };
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::telemetry::{Metrics, cut_off, known_method, protocol_version};
+use crate::telemetry::{Metrics, known_method, protocol_version};
 
 /// The span of one attempt and its measurement. Dropping this ends the span and records the
 /// attempt, as cancelled unless [`AttemptTelemetry::finish`] was called.
@@ -60,11 +60,10 @@ impl AttemptTelemetry {
         }
         if context.span().is_recording() {
             let mut attributes = shared.clone();
-            attributes.push(KeyValue::new("url.full", cut_off(&without_secrets(url))));
-            if method.is_none() {
-                let original = cut_off(request.method().as_str());
-                attributes.push(KeyValue::new("http.request.method_original", original));
-            }
+            // Only the scheme, host and port: a path can hold personal data, and credentials
+            // and a query string secrets.
+            let origin = url.origin().ascii_serialization();
+            attributes.push(KeyValue::new("url.full", origin));
             if retry > 0 {
                 let retry = i64::from(retry);
                 attributes.push(KeyValue::new("http.request.resend_count", retry));
@@ -176,15 +175,4 @@ fn server(request: &reqwest::Request) -> (String, Option<u16>) {
     };
     // An IPv6 address has brackets in both, but not here.
     (host.trim_matches(['[', ']']).to_owned(), port)
-}
-
-/// The URL without its credentials, query string and fragment, which may hold secrets.
-fn without_secrets(url: &Url) -> String {
-    let mut url = url.clone();
-    // Fail only for a URL without a host, which has no credentials.
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.into()
 }

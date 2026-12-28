@@ -1,8 +1,8 @@
 use std::{panic::AssertUnwindSafe, time::Instant};
 
 use axum::{
-    extract::Request,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    extract::{MatchedPath, Request},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -14,7 +14,7 @@ use crate::{
     error::{self, Error},
     headers::single_value,
     logging::{self, RequestIds},
-    telemetry::{Metrics, RequestTelemetry},
+    telemetry::{Metrics, RequestTelemetry, known_method},
 };
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -89,8 +89,10 @@ fn header_value(id: &str) -> HeaderValue {
 /// Logs the request, and records it for telemetry, when dropped, because a request whose client
 /// disconnects never finishes: the server drops it.
 struct RequestLine {
-    method: Method,
-    path: String,
+    /// One that OpenTelemetry knows, or `_OTHER`, because a client can make up any other.
+    method: &'static str,
+    /// The pattern of the matched route. Never the real path, which the client chooses.
+    route: Option<MatchedPath>,
     started: Instant,
     /// `None` until the response is ready.
     status: Option<StatusCode>,
@@ -106,9 +108,8 @@ struct RequestLine {
 impl RequestLine {
     fn start(request: &Request, telemetry: RequestTelemetry) -> Self {
         Self {
-            method: request.method().clone(),
-            // Without the query string, which may hold secrets.
-            path: request.uri().path().to_owned(),
+            method: known_method(request.method()).unwrap_or("_OTHER"),
+            route: request.extensions().get::<MatchedPath>().cloned(),
             started: Instant::now(),
             status: None,
             quiet: false,
@@ -126,21 +127,23 @@ impl Drop for RequestLine {
         self.telemetry.end(self.status, duration);
         let Self {
             method,
-            path,
+            route,
             error,
             ..
         } = self;
+        // Left out of the line if no route matched.
+        let http_route = route.as_ref().map(MatchedPath::as_str);
         let duration_ms = duration.as_millis() as u64;
         let status = self.status.map(|status| status.as_u16());
         match status {
-            None => tracing::warn!(%method, path, duration_ms, "request"),
+            None => tracing::warn!(method, http_route, duration_ms, "request"),
             Some(500..=599) if !self.expected => {
-                tracing::error!(%method, path, status, duration_ms, error, "request")
+                tracing::error!(method, http_route, status, duration_ms, error, "request")
             }
             Some(..=399) if self.quiet => {
-                tracing::debug!(%method, path, status, duration_ms, "request")
+                tracing::debug!(method, http_route, status, duration_ms, "request")
             }
-            Some(_) => tracing::info!(%method, path, status, duration_ms, "request"),
+            Some(_) => tracing::info!(method, http_route, status, duration_ms, "request"),
         }
     }
 }

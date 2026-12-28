@@ -913,17 +913,21 @@ mod tests {
     #[tokio::test]
     async fn every_request_logs_one_line() {
         let logs = Logs::capture(Level::INFO);
+        let code = Some("/status/{code}");
 
-        for (method, path, status, level) in [
-            ("GET", "/", 200, "INFO"),
-            ("GET", "/unknown", 404, "INFO"),
-            ("POST", "/", 405, "INFO"),
-            ("GET", "/status/302", 302, "INFO"),
-            ("GET", "/status/499", 499, "INFO"),
-            ("GET", "/status/500", 500, "ERROR"),
-            ("GET", "/status/503", 503, "ERROR"),
-            ("GET", "/status/599", 599, "ERROR"),
-            ("GET", "/status/600", 600, "INFO"),
+        for (method, path, logged_method, route, status, level) in [
+            ("GET", "/", "GET", Some("/"), 200, "INFO"),
+            ("GET", "/unknown", "GET", None, 404, "INFO"),
+            ("POST", "/", "POST", Some("/"), 405, "INFO"),
+            // Made up by the client, so not logged.
+            ("BREW", "/", "_OTHER", Some("/"), 405, "INFO"),
+            ("get", "/unknown", "_OTHER", None, 404, "INFO"),
+            ("GET", "/status/302", "GET", code, 302, "INFO"),
+            ("GET", "/status/499", "GET", code, 499, "INFO"),
+            ("GET", "/status/500", "GET", code, 500, "ERROR"),
+            ("GET", "/status/503", "GET", code, 503, "ERROR"),
+            ("GET", "/status/599", "GET", code, 599, "ERROR"),
+            ("GET", "/status/600", "GET", code, 600, "INFO"),
         ] {
             let response = send(router_with_test_routes(), request(method, path)).await;
 
@@ -932,8 +936,10 @@ mod tests {
             assert_eq!(response.status(), status);
             assert_eq!(line["level"], level, "{line}");
             assert_eq!(line["message"], "request");
-            assert_eq!(line["method"], method);
-            assert_eq!(line["path"], path);
+            assert_eq!(line["method"], logged_method, "{line}");
+            // Absent, not null, if no route matches.
+            assert_eq!(line.get("http_route"), route.map(Value::from).as_ref());
+            assert!(line.get("path").is_none(), "{line}");
             assert_eq!(line["status"], status);
             assert!(line["duration_ms"].is_u64(), "{line}");
         }
@@ -951,7 +957,7 @@ mod tests {
                 assert_eq!(line["level"], "DEBUG", "{line}");
                 assert_eq!(line["message"], "request");
                 assert_eq!(line["method"], method);
-                assert_eq!(line["path"], path);
+                assert_eq!(line["http_route"], path);
                 assert_eq!(line["status"], 200);
                 assert!(line["duration_ms"].is_u64(), "{line}");
                 drop(logs);
@@ -999,7 +1005,7 @@ mod tests {
         let line = logs.take_one();
         assert_eq!(line["level"], "INFO", "{line}");
         assert_eq!(line["message"], "request");
-        assert_eq!(line["path"], "/readyz");
+        assert_eq!(line["http_route"], "/readyz");
         assert_eq!(line["status"], 503);
         assert!(line.get("error").is_none(), "{line}");
         let body = error_body(ready, 503, "Service Unavailable").await;
@@ -1065,7 +1071,7 @@ mod tests {
 
             let line = logs.take_one();
             assert_eq!(line["level"], "INFO", "{line}");
-            assert_eq!(line["path"], path);
+            assert_eq!(line["http_route"], path);
             assert_eq!(line["status"], 405);
             assert_eq!(header(&response, "allow"), "GET,HEAD");
             error_body(response, 405, "Method Not Allowed").await;
@@ -1083,17 +1089,14 @@ mod tests {
         assert!((20..10_000).contains(&duration), "{line}");
     }
 
-    #[tokio::test]
-    async fn the_log_level_applies_to_libraries() {
-        // Axum logs input that it rejects at `TRACE`.
+    #[test]
+    fn the_log_level_applies_to_libraries() {
         for (level, logged) in [(Level::TRACE, true), (Level::DEBUG, false)] {
             let logs = Logs::capture(level);
 
-            send(router_with_test_routes(), request("GET", "/status/text")).await;
+            tracing::trace!(target: "hyper_util::client::legacy::pool", "library");
 
-            let lines = logs.take();
-            let from_axum = |line: &Value| line["target"].as_str().unwrap().starts_with("axum");
-            assert_eq!(lines.iter().any(from_axum), logged, "{lines:?}");
+            assert_eq!(logs.take().len(), usize::from(logged), "{level}");
         }
     }
 
@@ -1152,19 +1155,54 @@ mod tests {
                 let request_line = lines.iter().find(|line| line["message"] == "request");
                 assert_eq!(request_line.is_some(), logged, "{level} {path}: {lines:?}");
                 if let Some(line) = request_line {
-                    assert_eq!(line["path"], path);
+                    let route = (path != "/unknown").then(|| Value::from(path));
+                    assert_eq!(line.get("http_route"), route.as_ref());
                 }
-                // Otherwise no line from a library would be checked.
-                let from_axum = lines.iter().any(|line| line["target"] == "axum::rejection");
-                assert_eq!(
-                    from_axum,
-                    level == Level::TRACE && status == 400,
-                    "{lines:?}"
-                );
                 for line in lines {
                     assert!(!line.to_string().contains("marker"), "{level}: {line}");
                 }
             }
+        }
+    }
+
+    /// A path or a method can hold personal data, so none reaches a line or a span, not even
+    /// one of a library.
+    #[tokio::test]
+    async fn no_path_or_method_of_a_client_or_to_an_upstream_is_logged_or_traced() {
+        let (logs, spans) = Logs::capture_with_spans(Level::TRACE);
+        let unavailable = ResponseTemplate::new(503);
+        let upstream = upstream_in_turn(unavailable, ResponseTemplate::new(200)).await;
+        let answering = format!("http://{}/upstream-marker", upstream.address());
+        // Nothing listens there, and no other test can take the port.
+        let refusing = "http://127.0.0.1:1/upstream-marker".to_owned();
+
+        for (method, path, status) in [
+            ("GET", "/path-marker", 404),
+            ("method-marker", "/", 405),
+            // Axum rejects the parameter, and would log why, with its text.
+            ("GET", "/status/path-marker", 400),
+        ] {
+            let response = send(router_with_test_routes(), request(method, path)).await;
+            assert_eq!(response.status(), status, "{method} {path}");
+        }
+        for (url, status) in [(answering, 200), (refusing, 502)] {
+            let router = router_calling(Client::new(Limits::default(), None), &url);
+            let response = send(router, request("GET", "/any")).await;
+            assert_eq!(response.status(), status, "{url}");
+        }
+
+        let lines = logs.take();
+        for line in &lines {
+            assert!(!line.to_string().contains("marker"), "{line}");
+        }
+        // Otherwise no line of a library would be checked.
+        let from_library =
+            |line: &Value| line["target"].as_str().unwrap().starts_with("hyper_util");
+        assert!(lines.iter().any(from_library), "{lines:?}");
+        let spans = spans.take();
+        assert!(!client_spans(&spans).is_empty());
+        for span in spans {
+            assert!(!format!("{span:?}").contains("marker"), "{span:?}");
         }
     }
 
@@ -1186,7 +1224,7 @@ mod tests {
         assert_eq!(line["level"], "WARN");
         assert_eq!(line["message"], "request");
         assert_eq!(line["method"], "GET");
-        assert_eq!(line["path"], "/never");
+        assert_eq!(line["http_route"], "/never");
         assert!(line["duration_ms"].is_u64(), "{line}");
         assert!(line.get("status").is_none(), "{line}");
         for line in &lines {
@@ -1267,7 +1305,6 @@ mod tests {
                 ("http.route", "/spans/{id}"),
                 ("network.protocol.version", "1.1"),
                 ("request_id", header(&response, "x-request-id")),
-                ("url.path", "/spans/42"),
                 ("url.scheme", "http"),
             ]
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -1282,12 +1319,12 @@ mod tests {
     async fn a_span_has_a_route_only_if_one_matches_and_a_method_only_if_it_is_known() {
         let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
 
-        for (method, path, name, recorded, route, original) in [
-            ("GET", "/unknown/42", "GET", "GET", None, None),
-            ("POST", "/", "POST /", "POST", Some("/"), None),
-            ("QUERY", "/", "QUERY /", "QUERY", Some("/"), None),
-            ("BREW", "/", "HTTP /", "_OTHER", Some("/"), Some("BREW")),
-            ("get", "/unknown", "HTTP", "_OTHER", None, Some("get")),
+        for (method, path, name, recorded, route) in [
+            ("GET", "/unknown/42", "GET", "GET", None),
+            ("POST", "/", "POST /", "POST", Some("/")),
+            ("QUERY", "/", "QUERY /", "QUERY", Some("/")),
+            ("BREW", "/", "HTTP /", "_OTHER", Some("/")),
+            ("get", "/unknown", "HTTP", "_OTHER", None),
         ] {
             send(router(), request(method, path)).await;
 
@@ -1296,26 +1333,44 @@ mod tests {
             assert_eq!(span.name, name);
             assert_eq!(value("http.request.method").unwrap(), recorded);
             assert_eq!(value("http.route").as_deref(), route, "{method} {path}");
-            assert_eq!(value("http.request.method_original").as_deref(), original);
-            assert_eq!(value("url.path").unwrap(), path);
+            assert_eq!(value("http.request.method_original"), None);
+            assert_eq!(value("url.path"), None);
         }
     }
 
-    /// Many spans can wait for a collector that is down, so a client must not choose their size.
+    /// A client chooses both, so they could fill the logs, and the memory of waiting spans.
     #[tokio::test]
-    async fn long_paths_and_methods_are_cut_off_in_a_span() {
-        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
-        // `é` has two bytes, and the slash makes the limit fall inside one.
-        let path = format!("/{}", "é".repeat(10_000));
-        let method = "X".repeat(100_000);
+    async fn a_long_path_and_method_change_neither_the_line_nor_the_span() {
+        let (logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let mut sent = Vec::new();
 
-        send(router(), request(&method, &path)).await;
+        for (method, path) in [
+            ("X".to_owned(), "/x".to_owned()),
+            ("X".repeat(100_000), format!("/{}", "x".repeat(20_000))),
+        ] {
+            send(router(), request(&method, &path)).await;
 
-        let span = spans.take_one();
-        let recorded = attribute(&span, "url.path").unwrap();
-        assert_eq!(recorded, format!("/{}", "é".repeat(511)));
-        let original = attribute(&span, "http.request.method_original").unwrap();
-        assert_eq!(original, "X".repeat(1024));
+            let mut line = logs.take_one();
+            // Differ between any two requests.
+            for name in [
+                "timestamp",
+                "duration_ms",
+                "request_id",
+                "correlation_id",
+                "trace_id",
+                "span_id",
+            ] {
+                assert!(line.as_object_mut().unwrap().remove(name).is_some());
+            }
+            let span = spans.take_one();
+            let names: Vec<_> = attributes(&span)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            sent.push((line, span.name, names));
+        }
+
+        assert_eq!(sent[0], sent[1]);
     }
 
     #[tokio::test]
@@ -2052,7 +2107,7 @@ mod tests {
             let line = logs.take_one();
             assert_eq!(line["level"], "ERROR");
             assert_eq!(line["message"], "request");
-            assert_eq!(line["path"], path);
+            assert_eq!(line["http_route"], path);
             assert_eq!(line["status"], 503);
             assert_eq!(line["error"], "the request timed out");
             assert!(line["duration_ms"].as_u64().unwrap() >= 50, "{line}");
@@ -2581,7 +2636,7 @@ mod tests {
             for line in &lines[2..] {
                 assert_eq!(line["level"], "WARN");
                 assert_eq!(line["message"], "request");
-                assert_eq!(line["path"], "/never");
+                assert_eq!(line["http_route"], "/never");
                 assert!(line.get("status").is_none(), "{line}");
             }
         }
@@ -2702,7 +2757,7 @@ mod tests {
         assert_eq!(logs.take_one()["message"], "shutting down");
         // The port is still open.
         drop(send_on_new_connection(running.address, "/").await);
-        assert_eq!(logs.take_one()["path"], "/");
+        assert_eq!(logs.take_one()["http_route"], "/");
 
         let stopping = Instant::now();
         running.signals.send(Interrupt).unwrap();
@@ -2715,7 +2770,7 @@ mod tests {
         assert_eq!(lines[0]["message"], "shutdown interrupted");
         assert_eq!(lines[0]["signal"], "SIGINT");
         assert_eq!(lines[0]["connections"], 1);
-        assert_eq!(lines[1]["path"], "/never");
+        assert_eq!(lines[1]["http_route"], "/never");
         assert!(lines[1].get("status").is_none(), "{lines:?}");
     }
 
@@ -2878,7 +2933,7 @@ mod tests {
         assert_eq!(lines[0]["error"], "secret-order 42 is broken");
         assert_location(&lines[0]);
         assert_eq!(lines[1]["message"], "request");
-        assert_eq!(lines[1]["path"], "/panic");
+        assert_eq!(lines[1]["http_route"], "/panic");
         assert_eq!(lines[1]["status"], 500);
         assert_eq!(lines[1]["error"], "the handler panicked");
         for line in &lines {
@@ -3322,7 +3377,8 @@ mod tests {
         let ok = ResponseTemplate::new(200).set_body_string("secret");
         let upstream = upstream_in_turn(ResponseTemplate::new(503), ok).await;
         let address = *upstream.address();
-        let url = format!("http://secret-user:secret-pass@{address}/stock/42?key=secret#secret");
+        let url =
+            format!("http://secret-user:secret-pass@{address}/secret-path/42?key=secret#secret");
         let router = router_calling(Client::new(Limits::default(), None), &url);
 
         send(router, request("GET", "/any")).await;
@@ -3338,7 +3394,8 @@ mod tests {
             assert_eq!(span.parent_span_id, server.span_context.span_id());
             assert!(!format!("{span:?}").contains("secret"), "{span:?}");
         }
-        let url = format!("http://{address}/stock/42");
+        // Only the scheme, host and port.
+        let url = format!("http://{address}");
         let port = address.port().to_string();
         let shared = [
             ("http.request.method", "GET"),
@@ -3721,8 +3778,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn methods_that_opentelemetry_does_not_know_add_no_time_series() {
-        let _logs = Logs::capture(Level::INFO);
+    async fn methods_that_opentelemetry_does_not_know_reach_no_series_or_span() {
+        let (_logs, spans) = Logs::capture_with_spans(Level::INFO);
         let measured = Measured::start();
         let upstream = upstream(ResponseTemplate::new(200)).await;
 
@@ -3739,6 +3796,14 @@ mod tests {
         let series = measured.only_attempts();
         assert_eq!(series.requests, 2);
         assert_eq!(series.label("http.request.method"), Some("_OTHER"));
+        let spans = spans.take();
+        let attempts = client_spans(&spans);
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            let method = attribute(attempt, "http.request.method");
+            assert_eq!(method.as_deref(), Some("_OTHER"));
+            assert_eq!(attribute(attempt, "http.request.method_original"), None);
+        }
     }
 
     #[tokio::test]

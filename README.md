@@ -274,7 +274,7 @@ A line can have more fields, also top-level and in `snake_case`:
 | A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
 | The thread that writes the log cannot be started | `ERROR` | `cannot start log writer` | `error` |
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
-| A request ends | See [Request lines](#request-lines) | `request` | `method`, `path`, `status`, `duration_ms`, `error` |
+| A request ends | See [Request lines](#request-lines) | `request` | `method`, `http_route`, `status`, `duration_ms`, `error` |
 | A connection fails, or its [headers time out](#header-timeout) | `DEBUG` | `connection closed` | `error` |
 | `SIGTERM` or `SIGINT` starts a [graceful shutdown](#graceful-shutdown) | `INFO` | `shutting down` | `signal` |
 | Every request has finished, and the service exits | `INFO` | `stopped` | None |
@@ -289,7 +289,7 @@ A line can have more fields, also top-level and in `snake_case`:
 
 After any of these three startup errors the service exits with code 1 and prints nothing on stderr. Before a failed start or a panic ends the process, it waits at most 1 second for stdout to take its lines. A start on which no thread can be started at all is different. Its line reaches a regular file, which is written without a limit, and on Linux a pipe or a terminal. Anything else, such as a socket to a system's log collector, does not get it.
 
-`LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. The OpenTelemetry library's own lines are hidden at every level, because it would write one for every failed export.
+`LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. Two kinds of lines from libraries are hidden at every level: the OpenTelemetry library's own, because it would write one for every failed export, and Axum's about [rejected requests](#secrets-in-logs), which can quote them.
 
 ### Dropped lines
 
@@ -311,14 +311,16 @@ These are therefore operational logs, **not an audit trail**. Keep records that 
 Every request logs exactly one line, including those for unknown paths and wrong methods. The exceptions are a line that is [dropped](#dropped-lines), and a request that a [shutdown](#graceful-shutdown) cuts off but cannot cancel before the process exits:
 
 ```json
-{"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}
+{"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","http_route":"/","status":200}
 ```
 
 - The level is `ERROR` for a 5xx status, except the 503 from `/readyz` during a [shutdown](#graceful-shutdown), which is expected and logged at `INFO` with no `error`. It is `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
 - `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
 - If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out, or when [a call to an upstream](#when-a-call-fails) failed. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
-- `path` leaves out the query string. The query string, headers and bodies are not in the line, because they [may hold secrets](#secrets-in-logs).
+- `method` is the method, or `_OTHER` for one that OpenTelemetry does not know, by the same rule as in the [metrics](#metrics).
+- `http_route` is the pattern of the matched route, such as `/orders/{id}`, also with [telemetry](#telemetry) off. It is absent if no route matches.
+- The real path, the query string, headers and bodies are not in the line, because they [may hold personal data or secrets](#secrets-in-logs).
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
 
@@ -351,13 +353,12 @@ Every panic logs one `ERROR` line, which can be [dropped](#dropped-lines) like a
 
 ### Secrets in logs
 
-The service never logs a request's query string, headers or body, at any `LOG_LEVEL`. The exceptions are a valid [correlation ID](#request-and-correlation-ids) and the trace ID of a valid [`traceparent`](#trace-context). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
+The service never logs or traces a request's path, query string, headers or body, or a method that OpenTelemetry does not know, at any `LOG_LEVEL`. Nor does it log or trace the path or query string of a URL that it calls. A new route needs no code for this: requests are identified by its pattern. The exceptions are a valid [correlation ID](#request-and-correlation-ids) and the trace ID of a valid [`traceparent`](#trace-context). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
 
 **Never put a secret, or request data that may hold one, in any of these places:**
 
 | Place | Where it goes |
 |---|---|
-| A path | `path` is the real path, not the route's pattern, and so is `url.path` in [traces](#traces). Accept a token in a header or the body, not in a route such as `/reset/{token}`. The path of a URL that you call is in `url.full` of its [span](#spans-of-calls-to-upstreams), so send a token to an upstream in a header too. |
 | An error or any of its causes | `error` has the text of the whole chain when a handler returns an unexpected error, and the cause when [a call to an upstream](#when-a-call-fails) fails |
 | A panic message | `error` has it as it is. This includes the errors that `unwrap` and `expect` print. |
 | Your own log calls | Every field and message is logged as it is |
@@ -377,7 +378,7 @@ When the input may be secret, replace such an error with one that you write, ins
 let pin: u16 = serde_json::from_str(&stored).map_err(|_| "the stored PIN is not a number")?;
 ```
 
-Axum logs why an extractor rejected a request at `TRACE`, and that text can contain the input too. `Json` and `Query` do this with the body and the query string. They need Axum features that are not enabled here. If you enable them, do not use `trace` where requests hold real secrets.
+Axum writes a line at `TRACE` when an extractor rejects a request, and its text can quote the input: `Path` a segment of the path, and `Json` and `Query`, if you enable their Axum features, the body and the query string. So these lines, with the target `axum::rejection`, are hidden at every `LOG_LEVEL`. The response to the client still says why.
 
 ## Telemetry
 
@@ -412,14 +413,14 @@ Every request has one server span, except [health checks](#health-checks) and re
 | Attribute | Value |
 |---|---|
 | `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know. The span's name then has `HTTP` instead. |
-| `http.request.method_original` | The first 1024 bytes of the real method, only if the other is `_OTHER` |
 | `http.route` | The route's pattern. Absent if no route matches. |
 | `http.response.status_code` | The status. Absent if the request was cancelled. |
 | `error.type` | Only for the failures in the next table |
-| `url.path` | The first 1024 bytes of the real path, without the query string |
 | `url.scheme` | Always `http`, also behind a proxy that handles TLS |
 | `network.protocol.version` | `1.1` or `1.0` |
 | `request_id`, `correlation_id` | The [IDs](#request-and-correlation-ids) in the logs and the response |
+
+OpenTelemetry's HTTP conventions require `url.path`, and keep a method that they do not know in `http.request.method_original`. The span has neither, because a client [chooses both](#secrets-in-logs).
 
 | Outcome | `error.type` | Span status |
 |---|---|---|
@@ -436,19 +437,18 @@ let order = load_order(id).instrument(span).await?;
 
 - Spans of `INFO` and above are exported, whatever `LOG_LEVEL` is. With telemetry on, less severe ones are disabled, so log lines inside them still have the request's IDs, but `Span::current()` is the span around them. Do not name one as the `parent:` of a span: it would start a trace of its own, even for a request that is not sampled.
 - Log lines are not copied into the trace.
-- A span that the service creates never has the query string, a header other than a valid correlation ID, the [trace context](#trace-context) and the host and port of a `Host` header that a [call to an upstream](#spans-of-calls-to-upstreams) sets, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
+- A span that the service creates never has a path, a query string, a method that OpenTelemetry does not know, a header other than a valid correlation ID, the [trace context](#trace-context) and the host and port of a `Host` header that a [call to an upstream](#spans-of-calls-to-upstreams) sets, the body, the client's address, the user agent or the text of an error, unless you add it. [Keep secrets out](#secrets-in-logs) of the names and fields of your spans.
 - A task started with `tokio::spawn` needs `.instrument(tracing::Span::current())` for its spans to be in the trace. Without it, they start a trace of their own, and are exported even if the request is [not sampled](#trace-context).
 
 #### Spans of calls to upstreams
 
-With [telemetry](#telemetry) on, every [attempt](GLOSSARY.md) of a [call to an upstream](#http-client) has one client span, so a call that is [retried](#retries) has several. As for server spans, none is exported for a [health check](#health-checks) or a caller that is [not sampled](#trace-context). It is named by the method, such as `GET`, and its names and attributes follow OpenTelemetry's HTTP conventions. It ends when the whole response body has arrived, or when the attempt fails.
+With [telemetry](#telemetry) on, every [attempt](GLOSSARY.md) of a [call to an upstream](#http-client) has one client span, so a call that is [retried](#retries) has several. As for server spans, none is exported for a [health check](#health-checks) or a caller that is [not sampled](#trace-context). It is named by the method, such as `GET`, and its names and attributes follow OpenTelemetry's HTTP conventions, except that `url.full` has no path and the made-up name of a method is left out. It ends when the whole response body has arrived, or when the attempt fails.
 
 | Attribute | Value |
 |---|---|
 | `http.request.method` | The method, or `_OTHER` for one that OpenTelemetry does not know. The span's name then has `HTTP` instead. |
-| `http.request.method_original` | The first 1024 bytes of the real method, only if the other is `_OTHER` |
 | `server.address`, `server.port` | The host and port of the URL, or of a `Host` header that the handler set, such as for a virtual host |
-| `url.full` | The first 1024 bytes of the URL, without its credentials, query string and fragment. **It has the path**, so [keep secrets out of it](#secrets-in-logs). |
+| `url.full` | Only the scheme, host and port of the URL, such as `http://inventory:9000`. A port that is the default of the scheme is left out. |
 | `http.request.resend_count` | The number of the retry: `1` for the first. Absent for the first attempt. |
 | `http.response.status_code` | The status. Absent if no response arrived. |
 | `network.protocol.version` | The version of the response, such as `1.1`. Absent if no response arrived. |
