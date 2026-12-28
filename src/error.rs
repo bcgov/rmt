@@ -5,7 +5,27 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde::Serialize;
+use utoipa::ToSchema;
+
+/// The content type of an error response.
+pub const PROBLEM_JSON: &str = "application/problem+json";
+
+/// The body of an error response, in the format of RFC 9457.
+// The fields are in the order that clients have always received them.
+#[derive(Serialize, ToSchema)]
+pub struct Problem<'a> {
+    /// An explanation written for the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    detail: Option<&'a str>,
+    /// The ID of the request, as in the `X-Request-ID` header.
+    request_id: &'a str,
+    /// The HTTP status.
+    status: u16,
+    /// The standard phrase for the status.
+    title: &'a str,
+}
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -140,20 +160,16 @@ pub fn write_body(response: &mut Response, request_id: &str) -> Option<Arc<Error
     };
     // Every `Error` has a standard phrase, but a handler can return any status.
     let title = status.canonical_reason()?;
-    let mut body = json!({
-        "title": title,
-        "status": status.as_u16(),
-        "request_id": request_id,
-    });
-    if let Some(detail) = error.as_deref().and_then(Error::detail) {
-        body["detail"] = detail.into();
-    }
-    *response.body_mut() = Body::from(body.to_string());
+    let problem = Problem {
+        detail: error.as_deref().and_then(Error::detail),
+        request_id,
+        status: status.as_u16(),
+        title,
+    };
+    let body = serde_json::to_vec(&problem).expect("the error body should be JSON");
+    *response.body_mut() = Body::from(body);
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/problem+json"),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(PROBLEM_JSON));
     // Axum sets the length of the new body, but only if there is none.
     headers.remove(header::CONTENT_LENGTH);
     error

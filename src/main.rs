@@ -1,3 +1,4 @@
+mod api_description;
 mod body_limit;
 mod config;
 mod error;
@@ -28,7 +29,6 @@ use axum::{
     http::{HeaderValue, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
 };
 
 use tokio::{
@@ -36,6 +36,7 @@ use tokio::{
     runtime::{Builder, Handle, Runtime},
 };
 use tracing::Level;
+use utoipa_axum::router::OpenApiRouter;
 
 use config::{Config, InvalidSetting};
 use error::Error;
@@ -197,11 +198,15 @@ fn router(
 }
 
 fn routes(stopping: Stopping) -> Router {
-    Router::new()
-        .route("/", get(greet))
-        .route(health::LIVEZ, get(health::livez))
-        .route(health::READYZ, get(health::readyz))
-        .with_state(stopping)
+    api_description::serve(endpoints()).with_state(stopping)
+}
+
+/// The service's own endpoints. Register each one here, so that the API description has it.
+fn endpoints() -> OpenApiRouter<Stopping> {
+    api_description::router()
+        .routes(utoipa_axum::routes!(greet))
+        .routes(utoipa_axum::routes!(health::livez))
+        .routes(utoipa_axum::routes!(health::readyz))
 }
 
 /// Adds what every route shares, including unknown paths and wrong methods.
@@ -257,11 +262,19 @@ async fn limit_duration(limit: Duration, request: Request, next: Next) -> Respon
         .unwrap_or_else(|_| Error::Timeout.into_response())
 }
 
+/// Greets the caller.
+#[utoipa::path(
+    get,
+    path = "/",
+    responses((status = 200, description = "The greeting", body = String, content_type = "text/plain; charset=utf-8")),
+)]
 async fn greet() -> &'static str {
     "Hello, world!"
 }
 
 #[cfg(test)]
+// Test-only routes need no description.
+#[expect(clippy::disallowed_methods)]
 mod tests {
     use std::{
         cell::Cell,
@@ -313,8 +326,10 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
+        api_description,
         body_limit::EXTRACTOR_REJECTION,
-        error::Error,
+        endpoints,
+        error::{Error, PROBLEM_JSON, Problem},
         http_client::{Client, Limits, Request as OutgoingRequest},
         log_lines::log_lines,
         logging::{self, BackgroundWriter},
@@ -4599,5 +4614,345 @@ mod tests {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("a failed assertion"), "{stderr}");
         assert!(!stderr.contains("a reported panic"), "{stderr}");
+    }
+
+    /// What `GET /openapi.json` of this router returns.
+    async fn description(router: Router) -> Value {
+        let response = send(router, request("GET", "/openapi.json")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header(&response, "content-type"), "application/json");
+        let body = to_bytes(response.into_body(), LARGE).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_description_is_openapi_3_1_about_this_package_only() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description(router()).await;
+
+        assert_eq!(description["openapi"], "3.1.0");
+        // Nothing else, such as a contact or licence.
+        assert_eq!(
+            description["info"],
+            serde_json::json!({
+                "title": env!("CARGO_PKG_NAME"),
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        );
+        assert!(description.get("servers").is_none(), "{description}");
+    }
+
+    #[tokio::test]
+    async fn the_description_has_the_greeting_and_the_health_checks_but_not_itself() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description(router()).await;
+
+        let paths = description["paths"].as_object().unwrap();
+        let operations: Vec<_> = paths
+            .iter()
+            .flat_map(|(path, item)| {
+                let item = item.as_object().unwrap().iter();
+                item.map(move |(method, operation)| {
+                    (
+                        path.as_str(),
+                        method.as_str(),
+                        operation["operationId"].as_str().unwrap(),
+                        operation["tags"].clone(),
+                    )
+                })
+            })
+            .collect();
+        let health = serde_json::json!(["Health checks"]);
+        assert_eq!(
+            operations,
+            [
+                ("/", "get", "greet", Value::Null),
+                ("/livez", "get", "livez", health.clone()),
+                ("/readyz", "get", "readyz", health),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_for_the_description_is_logged_traced_and_measured() {
+        let (logs, spans) = Logs::capture_with_spans(Level::INFO);
+        let measured = Measured::start();
+
+        send(measured.router(), request("GET", "/openapi.json")).await;
+
+        let line = logs.take_one();
+        assert_eq!(line["level"], "INFO", "{line}");
+        assert_eq!(line["http_route"], "/openapi.json");
+        assert_eq!(line["http_response_status_code"], 200);
+        assert_eq!(spans.take_one().name, "GET /openapi.json");
+        let series = measured.series();
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert_eq!(series[0].label("http.route"), Some("/openapi.json"));
+    }
+
+    /// The schema of this content of a response, following its reference.
+    fn schema<'a>(
+        description: &'a Value,
+        path: &str,
+        status: &str,
+        content_type: &str,
+    ) -> &'a Value {
+        let response = &description["paths"][path]["get"]["responses"][status];
+        let schema = &response["content"][content_type]["schema"];
+        let reference = schema["$ref"].as_str().unwrap_or_else(|| {
+            panic!("{path} {status} should refer to a shared schema: {response}")
+        });
+        description.pointer(&reference[1..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_health_checks_describe_their_body() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description(router()).await;
+
+        for path in ["/livez", "/readyz"] {
+            let health = schema(&description, path, "200", "application/json");
+            assert_eq!(health["type"], "object", "{health}");
+            assert_eq!(health["required"], serde_json::json!(["status"]));
+            assert_eq!(health["properties"]["status"]["type"], "string");
+        }
+    }
+
+    /// Takes a body.
+    #[utoipa::path(
+        post,
+        path = "/test/echo",
+        request_body = String,
+        responses((status = 200, description = "The body", body = String)),
+    )]
+    async fn echo(body: String) -> String {
+        body
+    }
+
+    /// Has a 404 of its own.
+    #[utoipa::path(
+        get,
+        path = "/test/order",
+        responses((
+            status = 404,
+            description = "There is no such order",
+            body = Problem,
+            content_type = PROBLEM_JSON,
+        )),
+    )]
+    async fn find_order() -> Error {
+        Error::NotFound { detail: None }
+    }
+
+    /// The description of the real endpoints and of test-only ones, which have what they lack.
+    async fn description_with_test_endpoints() -> Value {
+        let endpoints = endpoints()
+            .routes(utoipa_axum::routes!(echo))
+            .routes(utoipa_axum::routes!(find_order));
+        let routes = api_description::serve(endpoints).with_state(Stopping::default());
+        description(with_middleware(
+            LONG,
+            LARGE,
+            Stopping::default(),
+            None,
+            routes,
+        ))
+        .await
+    }
+
+    /// Every described operation, such as `get /livez`.
+    fn operations(description: &Value) -> Vec<(String, &Value)> {
+        let paths = description["paths"].as_object().unwrap();
+        let operations = paths.iter().flat_map(|(path, item)| {
+            let item = item.as_object().unwrap().iter();
+            item.map(move |(method, operation)| (format!("{method} {path}"), operation))
+        });
+        operations.collect()
+    }
+
+    #[tokio::test]
+    async fn every_described_response_has_both_id_headers() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description_with_test_endpoints().await;
+
+        let operations = operations(&description);
+        assert_eq!(operations.len(), 5);
+        for (name, operation) in operations {
+            for (status, response) in operation["responses"].as_object().unwrap() {
+                for header in ["X-Request-ID", "X-Correlation-ID"] {
+                    assert_eq!(
+                        response["headers"][header]["schema"]["type"], "string",
+                        "{name} {status} {header}: {response}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_operation_takes_an_optional_correlation_id() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description_with_test_endpoints().await;
+
+        for (name, operation) in operations(&description) {
+            let parameters = operation["parameters"].as_array().unwrap();
+            assert_eq!(parameters.len(), 1, "{name}: {parameters:?}");
+            let parameter = &parameters[0];
+            assert_eq!(parameter["name"], "X-Correlation-ID", "{name}");
+            assert_eq!(parameter["in"], "header", "{name}");
+            assert_eq!(parameter["required"], false, "{name}");
+            // The values that ADR 0002 accepts.
+            assert_eq!(
+                parameter["schema"],
+                serde_json::json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                })
+            );
+            let about = parameter["description"].as_str().unwrap();
+            assert!(about.contains("invalid"), "{about}");
+            assert!(about.contains("replaced"), "{about}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_operation_has_the_shared_errors_in_one_format() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description_with_test_endpoints().await;
+
+        for (name, operation) in operations(&description) {
+            let has_body = name == "post /test/echo";
+            for (status, shared) in [("413", has_body), ("500", true), ("503", true)] {
+                let response = &operation["responses"][status];
+                assert_eq!(response.is_object(), shared, "{name} {status}: {response}");
+                if shared {
+                    assert_eq!(
+                        response["content"]["application/problem+json"]["schema"]["$ref"],
+                        "#/components/schemas/Problem",
+                        "{name} {status}: {response}"
+                    );
+                }
+            }
+        }
+        let problem = &description["components"]["schemas"]["Problem"];
+        assert_eq!(problem["type"], "object", "{problem}");
+        assert_eq!(
+            problem["required"],
+            serde_json::json!(["request_id", "status", "title"])
+        );
+        let properties = &problem["properties"];
+        assert_eq!(properties["request_id"]["type"], "string");
+        assert_eq!(properties["status"]["type"], "integer");
+        assert_eq!(properties["title"]["type"], "string");
+        // Optional, but never `null`.
+        assert_eq!(properties["detail"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn a_handlers_own_declaration_of_a_status_is_kept() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description_with_test_endpoints().await;
+
+        let paths = &description["paths"];
+        let shutting_down = &paths["/readyz"]["get"]["responses"]["503"];
+        assert_eq!(shutting_down["description"], "The service is shutting down");
+        let not_found = &paths["/test/order"]["get"]["responses"]["404"];
+        assert_eq!(not_found["description"], "There is no such order");
+    }
+
+    /// Sends the request, and checks that the router describes the status and content type of the
+    /// response for that operation.
+    async fn send_described(router: Router, method: &str, path: &str) -> Response<Body> {
+        let description = description(router.clone()).await;
+        let response = send(router, request(method, path)).await;
+
+        let operation = &description["paths"][path][method.to_lowercase()];
+        assert!(operation.is_object(), "no operation {method} {path}");
+        let status = response.status();
+        let described = &operation["responses"][status.as_str()];
+        assert!(
+            described.is_object(),
+            "{method} {path} does not describe the status {}",
+            status.as_u16()
+        );
+        match response.headers().get(header::CONTENT_TYPE) {
+            Some(content_type) => {
+                let content_type = content_type.to_str().unwrap();
+                assert!(
+                    described["content"].get(content_type).is_some(),
+                    "{method} {path} {status} does not describe the content type {content_type}"
+                );
+            }
+            None => assert!(
+                described.get("content").is_none(),
+                "{method} {path} {status} describes a body, but the response has no content type"
+            ),
+        }
+        response
+    }
+
+    #[tokio::test]
+    async fn every_response_of_the_shipped_endpoints_is_described() {
+        let _logs = Logs::capture(Level::INFO);
+
+        for (router, path, status) in [
+            (router(), "/", 200),
+            (router(), "/livez", 200),
+            (router(), "/readyz", 200),
+            (stopping_router(LONG), "/readyz", 503),
+        ] {
+            let response = send_described(router, "GET", path).await;
+
+            assert_eq!(response.status(), status, "{path}");
+        }
+    }
+
+    /// Answers with a status that it does not declare.
+    #[utoipa::path(get, path = "/test/teapot", responses((status = 200, description = "Tea")))]
+    async fn teapot() -> StatusCode {
+        StatusCode::IM_A_TEAPOT
+    }
+
+    /// Answers with a content type that it does not declare.
+    #[utoipa::path(
+        get,
+        path = "/test/mislabelled",
+        responses((status = 200, description = "An order", content_type = "application/json")),
+    )]
+    async fn mislabelled() -> &'static str {
+        "not JSON"
+    }
+
+    fn router_with_wrong_descriptions() -> Router {
+        let endpoints = endpoints()
+            .routes(utoipa_axum::routes!(teapot))
+            .routes(utoipa_axum::routes!(mislabelled));
+        let routes = api_description::serve(endpoints).with_state(Stopping::default());
+        with_middleware(LONG, LARGE, Stopping::default(), None, routes)
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "does not describe the status 418")]
+    async fn an_undescribed_status_fails_the_check() {
+        let _logs = Logs::capture(Level::INFO);
+
+        send_described(router_with_wrong_descriptions(), "GET", "/test/teapot").await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "does not describe the content type text/plain")]
+    async fn an_undescribed_content_type_fails_the_check() {
+        let _logs = Logs::capture(Level::INFO);
+
+        send_described(router_with_wrong_descriptions(), "GET", "/test/mislabelled").await;
     }
 }
