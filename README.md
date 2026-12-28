@@ -971,6 +971,12 @@ Implement each milestone independently while preserving existing functionality.
   - Exponential backoff and jitter
   - Circuit breakers where justified
 
+- [ ] **Releases**
+  - Semantic versioning, with a rule for what counts as a breaking change
+  - Changelog drafted from pull request titles and edited by a person
+  - Check that the tag, `Cargo.toml` and changelog agree
+  - Gitea release with its notes, created from a version tag
+
 - [ ] **PostgreSQL**
   - Local instance in Docker Compose
   - Connection pooling
