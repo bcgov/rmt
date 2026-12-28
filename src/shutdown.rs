@@ -90,8 +90,8 @@ const CLEANUP_LIMIT: Duration = Duration::from_millis(20);
 /// Once every request has finished, runs `flush` with the time that it can take, to send what the
 /// requests have left behind. It must not block.
 ///
-/// Run it on a runtime that no handler uses, on a thread whose log lines go through `logs`.
-/// Otherwise blocking code or a stalled stdout can delay it.
+/// Run it on a runtime that no handler uses, and log through `logs`. Otherwise blocking code or a
+/// stalled stdout can delay it.
 pub async fn serve_until_stopped(
     server: Server,
     mut listener: TcpListener,

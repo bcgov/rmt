@@ -1,7 +1,6 @@
-use std::{io, sync::mpsc, thread};
+mod background_writer;
 
 use opentelemetry_sdk::trace::SdkTracer;
-use tokio::sync::oneshot;
 use tracing::{Level, Span, Subscriber};
 use tracing_subscriber::{
     Registry,
@@ -13,6 +12,8 @@ use tracing_subscriber::{
 };
 
 use crate::telemetry;
+
+pub use background_writer::{BackgroundWriter, FlushOnPanic};
 
 /// The IDs on every line written during a request. See `GLOSSARY.md`.
 #[derive(Clone)]
@@ -39,68 +40,19 @@ const LIBRARY_TARGETS: [&str; 4] = [
     "opentelemetry_sdk",
 ];
 
-/// Logs everything up to `level`, from the service and its libraries, as flat JSON on stdout.
+/// Logs everything up to `level`, from the service and its libraries, as flat JSON to `writer`.
 /// Gives spans to `tracer`, if there is one.
 ///
 /// Also installs [`report_panics`]. Call once, at startup.
-pub fn init(level: Level, tracer: Option<SdkTracer>) {
-    subscriber(level, std::io::stdout, tracer).init();
+pub fn init(level: Level, writer: BackgroundWriter, tracer: Option<SdkTracer>) {
+    subscriber(level, writer, tracer).init();
     report_panics();
 }
 
 /// Logs what `start` does, although [`init`] has not been called yet. Reports its panics too.
-pub fn while_starting<T>(level: Level, start: impl FnOnce() -> T) -> T {
+pub fn while_starting<T>(level: Level, writer: BackgroundWriter, start: impl FnOnce() -> T) -> T {
     report_panics();
-    tracing::subscriber::with_default(subscriber(level, std::io::stdout, None), start)
-}
-
-/// Writes log lines from a thread of its own, so that the thread that logs them never waits.
-///
-/// Writing to stdout blocks while nobody reads it, for example when a log collector stalls.
-#[derive(Clone)]
-pub struct BackgroundWriter(mpsc::Sender<Message>);
-
-enum Message {
-    Write(Vec<u8>),
-    /// Answered once everything sent before it has been written.
-    Flush(oneshot::Sender<()>),
-}
-
-impl BackgroundWriter {
-    pub fn start(mut output: impl io::Write + Send + 'static) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            for message in receiver {
-                match message {
-                    // There is nowhere to report that a log line was not written.
-                    Message::Write(line) => drop(output.write_all(&line)),
-                    Message::Flush(done) => {
-                        let _ = output.flush();
-                        let _ = done.send(());
-                    }
-                }
-            }
-        });
-        Self(sender)
-    }
-
-    /// Waits until every line so far has been written. Can wait forever, so limit it.
-    pub async fn flush(&self) {
-        let (done, flushed) = oneshot::channel();
-        let _ = self.0.send(Message::Flush(done));
-        let _ = flushed.await;
-    }
-}
-
-impl io::Write for BackgroundWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let _ = self.0.send(Message::Write(bytes.to_vec()));
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    tracing::subscriber::with_default(subscriber(level, writer, None), start)
 }
 
 /// Logs every panic in the process as one line, instead of Rust's plain text on stderr.

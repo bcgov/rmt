@@ -8,11 +8,15 @@ mod collector;
 mod http;
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    fs::{self, File},
+    io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    process::{Child, Command, Output, Stdio},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::Path,
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -32,6 +36,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter than the default shutdown timeout, so that a test fails if the service waits for it.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A stack too large to allocate, so that no thread can start, as when the process may not have
+/// more threads.
+const NO_THREADS: (&str, &str) = ("RUST_MIN_STACK", "1000000000000000");
+
 /// The service with only the given variables set.
 fn service(variables: &[(&str, &str)]) -> Command {
     let mut command = Command::new(SERVICE);
@@ -42,6 +50,49 @@ fn service(variables: &[(&str, &str)]) -> Command {
 fn assert_startup_failure(output: &Output) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_log_writer_that_cannot_start_is_logged() {
+    let output = service(&[NO_THREADS]).output().unwrap();
+
+    assert_startup_failure(&output);
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["level"], "ERROR");
+    assert_eq!(lines[0]["message"], "cannot start log writer");
+    assert!(lines[0]["error"].is_string(), "{lines:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn invalid_variables_are_logged_even_if_the_log_writer_cannot_start() {
+    let output = service(&[NO_THREADS, ("LOG_LEVEL", "secret-level")])
+        .output()
+        .unwrap();
+
+    assert_startup_failure(&output);
+    let lines = log_lines(&output.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["message"], "invalid configuration");
+    assert_eq!(lines[0]["variable"], "LOG_LEVEL");
+}
+
+/// Unlike a pipe, a file cannot stall, and is written without a time limit.
+#[test]
+fn a_log_writer_that_cannot_start_is_logged_to_a_file() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-log-writer.log");
+
+    let status = service(&[NO_THREADS])
+        .stdout(File::create(&path).unwrap())
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(1), "{status}");
+    let lines = log_lines(&fs::read(&path).unwrap());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["message"], "cannot start log writer");
 }
 
 fn is_port_taken(line: &Value) -> bool {
@@ -119,6 +170,20 @@ fn a_port_that_cannot_be_opened_is_logged() {
     assert!(is_port_taken(&lines[0]), "{lines:?}");
 }
 
+/// Waits for the process to exit by itself. Returns `None` if it has not within `limit`.
+fn exit_status(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A started service. Stops when dropped, so that a failing test does not leave it running.
 struct Running {
     child: Child,
@@ -188,29 +253,26 @@ impl Running {
         assert!(status.success(), "{status}");
     }
 
-    /// Waits for the line, which must be the next one, and returns it.
-    fn wait_for_line(&mut self, message: &str) -> Value {
+    /// Waits for the next line and returns it.
+    fn next_line(&mut self) -> Value {
         let line = self.stdout.recv_timeout(EXIT_TIMEOUT).unwrap();
-        assert!(
-            line.contains(&format!(r#""message":"{message}""#)),
-            "{line}"
-        );
         let value = serde_json::from_str(&line).unwrap();
         self.read.push(line);
         value
     }
 
+    /// Waits for the line, which must be the next one, and returns it.
+    fn wait_for_line(&mut self, message: &str) -> Value {
+        let line = self.next_line();
+        assert_eq!(line["message"], message, "{line}");
+        line
+    }
+
     /// Waits until the service exits by itself. Returns its exit code, which is `None` if a
     /// signal ended it, and its log lines.
     fn wait_for_exit(mut self) -> (Option<i32>, Vec<Value>) {
-        let deadline = Instant::now() + EXIT_TIMEOUT;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "still running: {:?}", self.read);
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = exit_status(&mut self.child, EXIT_TIMEOUT)
+            .unwrap_or_else(|| panic!("still running: {:?}", self.read));
         let (lines, stderr) = self.stop_and_read();
         assert_eq!(stderr, "");
         (status.code(), lines)
@@ -276,9 +338,12 @@ fn serve_request(variables: &[(&str, &str)], request: &str) -> (SocketAddr, Stri
         let mut running = Running::start(variables, address.port());
 
         let response = if logs_listening {
-            running
-                .wait_until_listening()
-                .then(|| send(address, request).unwrap())
+            running.wait_until_listening().then(|| {
+                let response = send(address, request).unwrap();
+                // Written from a thread of its own, so it can follow the response.
+                while running.next_line()["message"] != "request" {}
+                response
+            })
         } else {
             first_response(&mut running, address, request)
         };
@@ -545,48 +610,306 @@ fn a_second_signal_during_the_shutdown_delay_stops_the_service_immediately() {
     }
 }
 
-/// Sends requests until the service cannot log one, because the pipe is full.
-fn fill_stdout(address: SocketAddr) {
-    let path = "x".repeat(8 * 1024);
-    let request = format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    for _ in 0..1000 {
-        let mut connection = TcpStream::connect(address).unwrap();
-        connection
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
-        connection.write_all(request.as_bytes()).unwrap();
-        if connection.read(&mut [0]).is_err() {
-            return;
+/// Enough requests that their lines, of over 400 bytes, are several times what the pipe and the
+/// queue of log lines can hold.
+const FLOOD: usize = 30_000;
+
+/// Sends `count` requests over one connection and waits until every one is answered. The
+/// correlation ID of each is its number, from 0, padded to the longest that is kept.
+fn flood(address: SocketAddr, count: usize) {
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut sending = connection.try_clone().unwrap();
+    // On a thread of its own, because the service stops reading if the answers are not read.
+    let sender = thread::spawn(move || {
+        for number in 0..count {
+            let close = if number + 1 == count {
+                "Connection: close\r\n"
+            } else {
+                ""
+            };
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: localhost\r\nX-Correlation-ID: {number:0>128}\r\n\
+                 {close}\r\n"
+            );
+            sending.write_all(request.as_bytes())?;
         }
+        std::io::Result::Ok(())
+    });
+    let mut answers = String::new();
+    connection
+        .read_to_string(&mut answers)
+        .unwrap_or_else(|error| {
+            let answered = answers.matches("HTTP/1.1 200 OK").count();
+            panic!("answered {answered} of {count} requests: {error}")
+        });
+    sender.join().unwrap().unwrap();
+    assert_eq!(answers.matches("HTTP/1.1 200 OK").count(), count);
+}
+
+/// The number of a request of [`flood`], from its line.
+fn flood_number(line: &Value) -> usize {
+    assert_eq!(line["message"], "request", "{line}");
+    line["correlation_id"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_stalled_stdout_stops_neither_requests_nor_health_checks() {
+    let (address, mut running) = start(&[]);
+    let reading = Arc::clone(&running.reading);
+    let stalled = reading.lock().unwrap();
+
+    flood(address, FLOOD);
+    for path in ["/livez", "/readyz"] {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let response = send(address, &request).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{path}: {response}");
     }
-    panic!("stdout is not full");
+    drop(stalled);
+
+    // The lines from the start of the stall, in order, and then how many are missing.
+    let mut kept = 0;
+    let report = loop {
+        let line = running.next_line();
+        if line["message"] == "log lines dropped" {
+            break line;
+        }
+        assert_eq!(flood_number(&line), kept);
+        kept += 1;
+    };
+    assert_eq!(report["level"], "WARN");
+    assert_eq!(report["count"], FLOOD - kept, "{report}");
+
+    // Lines are logged again, and nothing more is said about the dropped ones.
+    assert_greeting(&send(address, GET_ROOT).unwrap());
+    running.wait_for_line("request");
+}
+
+#[test]
+fn no_line_is_dropped_while_stdout_is_read() {
+    let (address, mut running) = start(&[]);
+
+    // More bytes of lines than the queue can hold.
+    flood(address, FLOOD);
+
+    for number in 0..FLOOD {
+        assert_eq!(flood_number(&running.next_line()), number);
+    }
 }
 
 #[test]
 fn a_stalled_stdout_does_not_delay_the_exit() {
-    for (timeout, second_signal) in [("300", false), ("60000", true)] {
+    // With every request finished, the service waits for its last lines until the shutdown
+    // timeout or a second signal.
+    for (timeout, unfinished_request, second_signal, expected) in [
+        ("300", false, false, 0),
+        ("300", true, false, 1),
+        ("60000", false, true, 1),
+    ] {
         let (address, mut running) = start(&[("HTTP_SHUTDOWN_TIMEOUT_MS", timeout)]);
         let reading = Arc::clone(&running.reading);
         let stalled = reading.lock().unwrap();
-        fill_stdout(address);
+        // Far more than the pipe holds, so the service cannot write its last lines.
+        flood(address, 1000);
+        let _unfinished = unfinished_request.then(|| send_unfinished_request(address));
 
+        let started = Instant::now();
         running.signal("TERM");
         thread::sleep(Duration::from_millis(100));
         assert!(TcpStream::connect(address).is_err());
         if second_signal {
+            assert!(running.child.try_wait().unwrap().is_none());
             running.signal("INT");
         }
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = running.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "still running");
-            thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(status.code(), Some(1));
+        let status =
+            exit_status(&mut running.child, Duration::from_secs(2)).expect("still running");
+        assert_eq!(status.code(), Some(expected), "{timeout} {second_signal}");
+        if !second_signal {
+            assert!(started.elapsed() >= Duration::from_millis(300));
+        }
         drop(stalled);
+    }
+}
+
+/// A pipe that nothing reads, already full, so that whoever writes to it waits. Returns its two
+/// ends. Keep the first one until the writing is over.
+fn full_pipe() -> (PipeReader, PipeWriter) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut filling = writer.try_clone().unwrap();
+    let filled = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&filled);
+    // Waits for good once the pipe is full, and ends with an error when the reader is dropped.
+    thread::spawn(move || {
+        while filling.write_all(&[b'\n'; 4096]).is_ok() {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // The pipe is full once the writing has started and then stopped.
+    let mut before = 0;
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        let now = filled.load(Ordering::Relaxed);
+        if now > 0 && now == before {
+            return (reader, writer);
+        }
+        before = now;
+    }
+}
+
+/// Waits for a start that fails to exit with code 1, and kills it if it does not.
+fn assert_start_fails(mut command: Command) {
+    let mut child = command.spawn().unwrap();
+    // The writer that `command` holds would otherwise keep the other end open.
+    drop(command);
+    let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
+        let _ = child.kill();
+        panic!("still running");
+    };
+    assert_eq!(status.code(), Some(1), "{status}");
+}
+
+/// The service that cannot start its log writer, with at most `descriptors` open files, so that
+/// it may not be able to set up what it needs to write without the writer.
+fn service_without_threads_or_descriptors(descriptors: u32) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &format!(r#"ulimit -n {descriptors} && exec "$0""#)])
+        .arg(SERVICE)
+        .env_clear()
+        .envs([NO_THREADS]);
+    command
+}
+
+#[test]
+fn a_stalled_stdout_does_not_keep_a_start_short_of_descriptors_from_exiting() {
+    // Too few to set up anything, and enough for part of it.
+    for descriptors in [6, 9] {
+        let (_reader, writer) = full_pipe();
+        let mut command = service_without_threads_or_descriptors(descriptors);
+        command.stdout(writer);
+
+        assert_start_fails(command);
+    }
+}
+
+/// Such as the socket to a system's log collector. A socket cannot be written without waiting and
+/// without changing it for others, so the line is lost.
+#[test]
+fn a_log_writer_that_cannot_start_writes_nothing_to_a_socket() {
+    let (stdout, mut reader) = UnixStream::pair().unwrap();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(OwnedFd::from(stdout));
+
+    assert_start_fails(command);
+
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written).unwrap();
+    assert!(written.is_empty(), "{written:?}");
+}
+
+#[test]
+fn a_stalled_socket_does_not_keep_a_failed_start_from_exiting() {
+    let (mut stdout, _reader) = UnixStream::pair().unwrap();
+    stdout.set_nonblocking(true).unwrap();
+    while stdout.write(&[b'\n'; 4096]).is_ok() {}
+    stdout.set_nonblocking(false).unwrap();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(OwnedFd::from(stdout));
+
+    assert_start_fails(command);
+}
+
+#[test]
+fn another_writer_on_the_pipe_does_not_keep_a_failed_start_from_exiting() {
+    let (mut reader, writer) = full_pipe();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(writer);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    // Long enough for the service to be waiting for room.
+    thread::sleep(Duration::from_millis(200));
+
+    // The writer of `full_pipe`, which already waits, takes the room before the service can.
+    reader.read_exact(&mut [0; 4096]).unwrap();
+
+    let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
+        let _ = child.kill();
+        panic!("still running");
+    };
+    assert_eq!(status.code(), Some(1), "{status}");
+}
+
+/// A pipe on Linux has 16 pages, so this leaves one, which the first write takes. After that the
+/// pipe does not say that it can be written to, although the page has room.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_almost_full_pipe_gets_only_whole_lines() {
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(&[b'\n'; 15 * 4096]).unwrap();
+    let mut command = service(&[
+        NO_THREADS,
+        ("HTTP_HOST", "host"),
+        ("HTTP_PORT", "port"),
+        ("LOG_LEVEL", "level"),
+    ]);
+    command.stdout(writer);
+
+    assert_start_fails(command);
+
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written).unwrap();
+    let lines = log_lines(&written[15 * 4096..]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+}
+
+/// The mode is shared with every process that has the same pipe, such as the one that started
+/// the service.
+#[test]
+fn a_log_writer_that_cannot_start_leaves_a_blocking_pipe_blocking() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(writer.try_clone().unwrap());
+
+    assert_start_fails(command);
+
+    // Once the pipe is full, a write waits if it is blocking, and fails if it is not.
+    let (sender, failed) = mpsc::channel();
+    thread::spawn(move || {
+        let error = loop {
+            if let Err(error) = writer.write_all(&[b'\n'; 4096]) {
+                break error;
+            }
+        };
+        let _ = sender.send(error);
+    });
+    let error = failed.recv_timeout(Duration::from_millis(300));
+    assert!(error.is_err(), "the write did not wait: {error:?}");
+    drop(reader);
+}
+
+#[test]
+fn a_stalled_stdout_does_not_keep_a_failed_start_from_exiting() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    for (variables, expected) in [
+        (&[("LOG_LEVEL", "loud")][..], 1),
+        (&[("HTTP_PORT", &*port)], 1),
+        // A panic while the async runtime is built.
+        (&[("TOKIO_WORKER_THREADS", "0")], 101),
+        (&[NO_THREADS], 1),
+    ] {
+        let (_reader, writer) = full_pipe();
+        let mut child = service(variables).stdout(writer).spawn().unwrap();
+
+        let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
+            let _ = child.kill();
+            panic!("still running with {variables:?}");
+        };
+        assert_eq!(status.code(), Some(expected), "{variables:?}");
     }
 }
 

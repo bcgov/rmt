@@ -20,7 +20,7 @@ mod telemetry;
 #[path = "../tests/common/log_lines.rs"]
 mod log_lines;
 
-use std::{process::ExitCode, time::Duration};
+use std::{io, process::ExitCode, time::Duration};
 
 use axum::{
     Router,
@@ -35,10 +35,11 @@ use tokio::{
     net::TcpListener,
     runtime::{Builder, Handle, Runtime},
 };
+use tracing::Level;
 
-use config::Config;
+use config::{Config, InvalidSetting};
 use error::Error;
-use logging::BackgroundWriter;
+use logging::{BackgroundWriter, FlushOnPanic};
 use server::Server;
 use shutdown::{ShutdownTimes, Signals, Stopping};
 use telemetry::{Metrics, Telemetry};
@@ -49,36 +50,73 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Not `#[tokio::main]`, which builds the runtime first: a panic there would not be logged.
 fn main() -> ExitCode {
-    let config = match Config::load(|name| std::env::var_os(name)) {
+    let config = Config::load(|name| std::env::var_os(name));
+    let log_level = config
+        .as_ref()
+        .map_or(Config::default().log_level, |config| config.log_level);
+    // Every line goes through this, so that no thread waits for stdout.
+    let logs = match BackgroundWriter::start(std::io::stdout(), log_level) {
+        Ok(logs) => logs,
+        Err(error) => return fail_without_log_writer(log_level, config.err(), &error),
+    };
+    let _flush = FlushOnPanic(logs.clone());
+
+    let config = match config {
         Ok(config) => config,
         Err(invalid) => {
-            logging::init(Config::default().log_level, None);
-            for setting in invalid {
-                tracing::error!(
-                    variable = setting.name,
-                    expected = setting.expected,
-                    "invalid configuration"
-                );
-            }
+            logging::init(log_level, logs.clone(), None);
+            log_invalid(invalid);
+            logs.flush_before_exit();
             return ExitCode::FAILURE;
         }
     };
 
     // Before the final logging, which needs its tracer.
-    let telemetry = logging::while_starting(config.log_level, || {
+    let telemetry = logging::while_starting(log_level, logs.clone(), || {
         config.otlp_endpoint.as_deref().map(Telemetry::start)
     });
-    logging::init(config.log_level, telemetry.as_ref().map(Telemetry::tracer));
+    logging::init(
+        log_level,
+        logs.clone(),
+        telemetry.as_ref().map(Telemetry::tracer),
+    );
 
     // Handlers run on `workers`. Signals and the shutdown have a runtime of their own, on
     // this thread, because handlers that run blocking code can stop every worker.
     let workers = runtime(&mut Builder::new_multi_thread());
     let supervisor = runtime(&mut Builder::new_current_thread());
 
-    let code = serve(config, telemetry, workers.handle(), &supervisor);
+    let code = serve(config, telemetry, logs, workers.handle(), &supervisor);
     // Dropping it instead would wait for blocking code.
     workers.shutdown_background();
     code
+}
+
+fn log_invalid(settings: Vec<InvalidSetting>) {
+    for setting in settings {
+        tracing::error!(
+            variable = setting.name,
+            expected = setting.expected,
+            "invalid configuration"
+        );
+    }
+}
+
+/// Ends a start on which the thread that writes the log cannot be started. An invalid
+/// configuration is reported as on any other start.
+fn fail_without_log_writer(
+    log_level: Level,
+    invalid: Option<Vec<InvalidSetting>>,
+    error: &io::Error,
+) -> ExitCode {
+    let logs = BackgroundWriter::unwritten();
+    logging::init(log_level, logs.clone(), None);
+    match invalid {
+        Some(invalid) => log_invalid(invalid),
+        None => tracing::error!(%error, "cannot start log writer"),
+    }
+    logs.write_without_thread();
+    ExitCode::FAILURE
 }
 
 fn runtime(builder: &mut Builder) -> Runtime {
@@ -91,6 +129,7 @@ fn runtime(builder: &mut Builder) -> Runtime {
 fn serve(
     config: Config,
     telemetry: Option<Telemetry>,
+    logs: BackgroundWriter,
     workers: &Handle,
     supervisor: &Runtime,
 ) -> ExitCode {
@@ -105,20 +144,12 @@ fn serve(
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!(%address, %error, "cannot open port");
+            logs.flush_before_exit();
             return ExitCode::FAILURE;
         }
     };
 
     tracing::info!(%address, "listening");
-
-    // From here on, this thread must not wait for anything but the shutdown.
-    let logs = BackgroundWriter::start(std::io::stdout());
-    let writer = logs.clone();
-    let _logging = tracing::subscriber::set_default(logging::subscriber(
-        config.log_level,
-        move || writer.clone(),
-        None,
-    ));
 
     let stopping = Stopping::default();
     let server = Server::new(
@@ -2322,7 +2353,7 @@ mod tests {
                     stopping,
                     times,
                     // Unused, because `logs` gets the lines directly.
-                    BackgroundWriter::start(io::sink()),
+                    BackgroundWriter::start(io::sink(), Level::INFO).unwrap(),
                     async |_| {},
                     async || match received.recv().await {
                         Some(signal) => signal,

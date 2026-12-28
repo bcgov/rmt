@@ -221,6 +221,34 @@ fn docker_stop_shuts_the_service_down_gracefully() {
     assert_eq!(container.inspect("{{.State.ExitCode}}"), "0");
 }
 
+/// Without its log writer, the service opens its stdout anew. That needs permission on the
+/// container's pipe, and the service does not run as root.
+#[test]
+#[ignore = "needs the container image: run make test-integration"]
+fn the_container_logs_that_its_log_writer_cannot_start() {
+    let container = Container {
+        name: unique_name(),
+    };
+    // A stack too large to allocate, so that no thread can start.
+    docker(&[
+        "run",
+        "--detach",
+        "--name",
+        &container.name,
+        "--env",
+        "RUST_MIN_STACK=1000000000000000",
+        &image(),
+    ]);
+
+    assert_eq!(docker_text(&["wait", &container.name]), "1");
+
+    let logs = docker(&["logs", &container.name]);
+    assert!(logs.stderr.is_empty(), "{logs:?}");
+    let lines = log_lines(&logs.stdout);
+    let messages: Vec<_> = lines.iter().map(|line| &line["message"]).collect();
+    assert_eq!(messages, ["cannot start log writer"]);
+}
+
 /// A network of its own, where containers find each other by name. Removed when dropped, which
 /// has to be after its containers are.
 struct Network {
