@@ -28,10 +28,6 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> OpenApiRouter<S> {
 }
 
 /// The routes of the endpoints, and `GET /openapi.json` with their description.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the description does not describe itself"
-)]
 pub fn into_router<S: Clone + Send + Sync + 'static>(endpoints: OpenApiRouter<S>) -> Router<S> {
     let (routes, mut description) = endpoints.split_for_parts();
     add_shared_parts(&mut description);
@@ -40,7 +36,14 @@ pub fn into_router<S: Clone + Send + Sync + 'static>(endpoints: OpenApiRouter<S>
         [(header::CONTENT_TYPE, "application/json")],
         Bytes::from(json),
     );
-    routes.route(PATH, get(response))
+    // Allowed for this one route only: an attribute on the function, or on a call, would also allow
+    // every route added to it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the description does not describe itself"
+    )]
+    let add_undescribed_route = Router::route;
+    add_undescribed_route(routes, PATH, get(response))
 }
 
 /// Adds what every operation has in common, so that no handler declares it.

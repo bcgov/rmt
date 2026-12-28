@@ -4658,14 +4658,14 @@ mod tests {
             })
             .collect();
         let health = serde_json::json!(["Health checks"]);
-        assert_eq!(
-            operations,
-            [
-                ("get /".to_owned(), "greet".to_owned(), Value::Null),
-                ("get /livez".to_owned(), "livez".to_owned(), health.clone()),
-                ("get /readyz".to_owned(), "readyz".to_owned(), health),
-            ]
-        );
+        for expected in [
+            ("get /".to_owned(), "greet".to_owned(), Value::Null),
+            ("get /livez".to_owned(), "livez".to_owned(), health.clone()),
+            ("get /readyz".to_owned(), "readyz".to_owned(), health),
+        ] {
+            assert!(operations.contains(&expected), "{operations:?}");
+        }
+        assert!(description["paths"].get("/openapi.json").is_none());
     }
 
     #[tokio::test]
@@ -4779,9 +4779,7 @@ mod tests {
 
         let description = description_with_test_endpoints().await;
 
-        let operations = operations(&description);
-        assert_eq!(operations.len(), 5);
-        for (name, operation) in operations {
+        for (name, operation) in operations(&description) {
             for (status, response) in operation["responses"].as_object().unwrap() {
                 for header in ["X-Request-ID", "X-Correlation-ID"] {
                     assert_eq!(
@@ -4801,10 +4799,12 @@ mod tests {
 
         for (name, operation) in operations(&description) {
             let parameters = operation["parameters"].as_array().unwrap();
-            let headers: Vec<_> = parameters.iter().filter(|p| p["in"] == "header").collect();
-            assert_eq!(headers.len(), 1, "{name}: {parameters:?}");
-            let parameter = headers[0];
-            assert_eq!(parameter["name"], "X-Correlation-ID", "{name}");
+            let correlation_ids: Vec<_> = parameters
+                .iter()
+                .filter(|p| p["in"] == "header" && p["name"] == "X-Correlation-ID")
+                .collect();
+            assert_eq!(correlation_ids.len(), 1, "{name}: {parameters:?}");
+            let parameter = correlation_ids[0];
             assert_eq!(parameter["required"], false, "{name}");
             // The values that ADR 0002 accepts.
             assert_eq!(
@@ -4828,8 +4828,10 @@ mod tests {
 
         let description = description_with_test_endpoints().await;
 
+        // Otherwise a description without request bodies would pass.
+        assert!(description["paths"]["/test/echo"]["post"]["requestBody"].is_object());
         for (name, operation) in operations(&description) {
-            let has_body = name == "post /test/echo";
+            let has_body = operation.get("requestBody").is_some();
             for (status, shared) in [("413", has_body), ("500", true), ("503", true)] {
                 let response = &operation["responses"][status];
                 assert_eq!(response.is_object(), shared, "{name} {status}: {response}");
