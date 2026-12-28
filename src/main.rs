@@ -4697,6 +4697,7 @@ mod tests {
     }
 
     /// What `make openapi` runs. Ignored, so that `make test` never changes the file.
+    /// The `Makefile` names this test: if it is renamed, the command writes nothing.
     #[tokio::test]
     #[ignore = "writes openapi.json: run `make openapi`"]
     async fn write_openapi_json() {

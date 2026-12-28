@@ -670,9 +670,9 @@ A request for it is like any other: it has an `INFO` [request line](#request-lin
 
 ### The committed file
 
-[`openapi.json`](openapi.json), at the root of the repository, has the same content as `GET /openapi.json`. A pull request therefore shows every change to the API, and a client can be generated without running the service.
+[`openapi.json`](openapi.json), at the root of the repository, has the same content as `GET /openapi.json`. A pull request therefore shows every change to the description, and a client can be generated without running the service.
 
-`make openapi` rewrites it. `make test`, and so `make check`, fails while it is missing or out of date, and never changes it. Run the command and commit the result after you change:
+`make openapi` rewrites it. `make test`, and so `make check`, fails while it is missing or out of date, and never changes it. Run the command and commit the result after any change to the description, such as to:
 
 - an endpoint, or a type or `///` comment that the description takes from the code;
 - the package's name or version in `Cargo.toml`. Run `cargo check` first, so that `Cargo.lock` has the new value: the `make` commands do not change it.
