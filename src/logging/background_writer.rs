@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::{self, Write as _},
     mem,
     os::fd::AsFd as _,
@@ -23,6 +24,10 @@ pub const QUEUE_LIMIT: usize = 4 * 1024 * 1024;
 /// How long an exit that is not a shutdown, such as a failed start, waits for its log lines. A
 /// stdout that is read takes them far sooner.
 const EXIT_FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
+/// What a pipe that can be written to takes without waiting. POSIX promises this much, and macOS
+/// no more.
+const PIPE_BUF: usize = 512;
 
 /// Writes log lines from a thread of its own, so that the thread that logs them never waits.
 ///
@@ -112,13 +117,16 @@ impl BackgroundWriter {
     }
 
     /// Writes the lines of an [`unwritten`](Self::unwritten) writer to stdout from this thread,
-    /// for a start that fails because no thread can be started. A pipe is given at most
-    /// [`EXIT_FLUSH_LIMIT`]. Anything else, such as a file, is written without a limit.
+    /// for a start that fails because no thread can be started. Lines that stdout does not take
+    /// within [`EXIT_FLUSH_LIMIT`] are lost, unless it is a regular file, which cannot stall.
     pub fn write_without_thread(&self) {
         let lines = self.take_lines();
-        // An error means that stdout is not a pipe.
-        if write_to_stdout_pipe(&lines).is_err() {
+        // Anything else, or anything unknown, may never take them.
+        if fs::metadata("/dev/stdout").is_ok_and(|stdout| stdout.is_file()) {
             let _ = io::stdout().write_all(&lines);
+        } else {
+            // There is nowhere to report that they were not written.
+            let _ = write_when_writable(&lines);
         }
     }
 
@@ -217,19 +225,24 @@ impl<'writer> MakeWriter<'writer> for BackgroundWriter {
     }
 }
 
-/// Writes `lines` to stdout if it is a pipe, and gives up after [`EXIT_FLUSH_LIMIT`]. Tokio can
-/// do that without another thread. It leaves the pipe nonblocking, which only another process that
-/// shares it could notice.
-fn write_to_stdout_pipe(mut lines: &[u8]) -> io::Result<()> {
+/// Writes `lines` to stdout, each time only as much as it can take without waiting, and gives up
+/// after [`EXIT_FLUSH_LIMIT`]. Tokio can wait for stdout without another thread. Its mode is left
+/// as it is, because every process that has the same pipe shares it.
+fn write_when_writable(mut lines: &[u8]) -> io::Result<()> {
     let runtime = runtime::Builder::new_current_thread()
-        .enable_all()
+        .enable_io()
+        .enable_time()
         .build()?;
     runtime.block_on(async {
-        let pipe = pipe::Sender::from_owned_fd(io::stdout().as_fd().try_clone_to_owned()?)?;
         let write = async {
             while !lines.is_empty() {
-                pipe.writable().await?;
-                match pipe.try_write(lines) {
+                // "Unchecked" also takes a socket or a terminal, and does not make it
+                // nonblocking. Registered anew each time: Tokio would otherwise remember that
+                // stdout could be written, although the last piece may have filled it.
+                let copy = io::stdout().as_fd().try_clone_to_owned()?;
+                let stdout = pipe::Sender::from_owned_fd_unchecked(copy)?;
+                stdout.writable().await?;
+                match stdout.try_write(&lines[..lines.len().min(PIPE_BUF)]) {
                     Ok(written) => lines = &lines[written..],
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error),
@@ -237,9 +250,7 @@ fn write_to_stdout_pipe(mut lines: &[u8]) -> io::Result<()> {
             }
             Ok(())
         };
-        // There is nowhere to report that stdout is blocked or gone. The process exits anyway.
-        let _ = timeout(EXIT_FLUSH_LIMIT, write).await;
-        Ok(())
+        timeout(EXIT_FLUSH_LIMIT, write).await?
     })
 }
 

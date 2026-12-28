@@ -287,7 +287,7 @@ A line can have more fields, also top-level and in `snake_case`:
 | The [flush on shutdown](#graceful-shutdown) fails or runs out of time | `WARN` | `telemetry flush failed` | `error` |
 | Lines were [dropped](#dropped-lines) | `WARN` | `log lines dropped` | `count`: how many |
 
-After any of these three startup errors the service exits with code 1 and prints nothing on stderr. Before a failed start or a panic ends the process, it waits at most 1 second for stdout to take its lines. The one exception is a start on which no thread can be started: it waits that long only if stdout is a pipe, as in a container.
+After any of these three startup errors the service exits with code 1 and prints nothing on stderr. Before a failed start or a panic ends the process, it waits at most 1 second for stdout to take its lines. The one exception is a start on which no thread can be started and stdout is a regular file: the file is written without a limit.
 
 `LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. The OpenTelemetry library's own lines are hidden at every level, because it would write one for every failed export.
 

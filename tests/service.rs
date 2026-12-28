@@ -11,6 +11,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -755,6 +756,95 @@ fn full_pipe() -> (PipeReader, PipeWriter) {
         }
         before = now;
     }
+}
+
+/// Waits for a start that fails to exit with code 1, and kills it if it does not.
+fn assert_start_fails(mut command: Command) {
+    let mut child = command.spawn().unwrap();
+    // The writer that `command` holds would otherwise keep the other end open.
+    drop(command);
+    let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
+        let _ = child.kill();
+        panic!("still running");
+    };
+    assert_eq!(status.code(), Some(1), "{status}");
+}
+
+/// The service that cannot start its log writer, with at most `descriptors` open files, so that
+/// it may not be able to set up what it needs to write without the writer.
+fn service_without_threads_or_descriptors(descriptors: u32) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &format!(r#"ulimit -n {descriptors} && exec "$0""#)])
+        .arg(SERVICE)
+        .env_clear()
+        .envs([NO_THREADS]);
+    command
+}
+
+#[test]
+fn a_stalled_stdout_does_not_keep_a_start_short_of_descriptors_from_exiting() {
+    // Too few to set up anything, and enough for part of it.
+    for descriptors in [6, 9] {
+        let (_reader, writer) = full_pipe();
+        let mut command = service_without_threads_or_descriptors(descriptors);
+        command.stdout(writer);
+
+        assert_start_fails(command);
+    }
+}
+
+/// Such as the socket to a system's log collector.
+#[test]
+fn a_log_writer_that_cannot_start_is_logged_to_a_socket() {
+    let (stdout, reader) = UnixStream::pair().unwrap();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(OwnedFd::from(stdout));
+
+    assert_start_fails(command);
+
+    let mut written = Vec::new();
+    BufReader::new(reader).read_to_end(&mut written).unwrap();
+    let lines = log_lines(&written);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["message"], "cannot start log writer");
+}
+
+#[test]
+fn a_stalled_socket_does_not_keep_a_failed_start_from_exiting() {
+    let (mut stdout, _reader) = UnixStream::pair().unwrap();
+    stdout.set_nonblocking(true).unwrap();
+    while stdout.write(&[b'\n'; 4096]).is_ok() {}
+    stdout.set_nonblocking(false).unwrap();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(OwnedFd::from(stdout));
+
+    assert_start_fails(command);
+}
+
+/// The mode is shared with every process that has the same pipe, such as the one that started
+/// the service.
+#[test]
+fn a_log_writer_that_cannot_start_leaves_a_blocking_pipe_blocking() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut command = service(&[NO_THREADS]);
+    command.stdout(writer.try_clone().unwrap());
+
+    assert_start_fails(command);
+
+    // Once the pipe is full, a write waits if it is blocking, and fails if it is not.
+    let (sender, failed) = mpsc::channel();
+    thread::spawn(move || {
+        let error = loop {
+            if let Err(error) = writer.write_all(&[b'\n'; 4096]) {
+                break error;
+            }
+        };
+        let _ = sender.send(error);
+    });
+    let error = failed.recv_timeout(Duration::from_millis(300));
+    assert!(error.is_err(), "the write did not wait: {error:?}");
+    drop(reader);
 }
 
 #[test]
