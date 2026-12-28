@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first nine milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [metrics](#metrics) of durations, with a [local collector](#local-collector) to look at them. There is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives) and appears in the traces and metrics. Later milestones are listed in the [roadmap](#roadmap).
+The first ten milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [metrics](#metrics) of durations, with a [local collector](#local-collector) to look at them. There is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives) and appears in the traces and metrics. An [API description](#api-description) in OpenAPI is generated from the code, and [kept in the repository](#the-committed-file). Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -652,7 +652,7 @@ These error responses are sent unchanged:
 
 `GET /openapi.json` returns the [API description](GLOSSARY.md) in [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0.html), with content type `application/json`. It is generated from the code: see [ADR 0007](docs/adr/0007-generate-api-description-from-code.md).
 
-**Anyone who can reach the service can read it.** It is always on and has no setting, so block the path at a proxy if your API is not public. There is no documentation page, such as Swagger UI: open the description in a viewer of your own.
+**Anyone who can reach the service can read it.** It is always on and has no setting, so block the path at a proxy if your API is not public. There is no documentation page, such as Swagger UI: [open the file in a viewer](#open-it-in-a-viewer) on your machine.
 
 A request for it is like any other: it has an `INFO` [request line](#request-lines), a [span](#traces) and a [measurement](#metrics).
 
@@ -667,6 +667,28 @@ A request for it is like any other: it has an `INFO` [request line](#request-lin
 | Request header | Every operation has the optional `X-Correlation-ID`, limited to the [values that are accepted](#request-and-correlation-ids). An invalid one is replaced and does not fail the request. |
 | Shared errors | Every operation has 500 and 503, and one with a request body also has 413. A handler that declares one of these itself keeps its declaration. Another operation also answers 413 to a request that declares a body over the [limit](#request-body-limit), which the description leaves out. |
 | Error format | One schema, `Problem`, for the [error response](#error-responses), with content type `application/problem+json` |
+
+### The committed file
+
+[`openapi.json`](openapi.json), at the root of the repository, has the same content as `GET /openapi.json`. A pull request therefore shows every change to the API, and a client can be generated without running the service.
+
+`make openapi` rewrites it. `make test`, and so `make check`, fails while it is missing or out of date, and never changes it. Run the command and commit the result after you change:
+
+- an endpoint, or a type or `///` comment that the description takes from the code;
+- the package's name or version in `Cargo.toml`. Run `cargo check` first, so that `Cargo.lock` has the new value: the `make` commands do not change it.
+
+It is formatted over several lines, with the keys of each object in alphabetical order. Do not edit it by hand.
+
+### Open it in a viewer
+
+[Swagger UI](https://github.com/swagger-api/swagger-ui) can show the file from a container on your machine. From the root of the repository:
+
+```sh
+docker run --rm -p 127.0.0.1:8081:8080 -v "$PWD/openapi.json:/openapi.json:ro" \
+  -e SWAGGER_JSON=/openapi.json swaggerapi/swagger-ui:v5.36.0
+```
+
+Open <http://127.0.0.1:8081>, and stop the viewer with Ctrl-C. It is for reading: the description names no server, so **Try it out** does not reach the service.
 
 ### Describe a new endpoint
 
@@ -699,6 +721,8 @@ A request for it is like any other: it has an `INFO` [request line](#request-lin
    let request = request("GET", "/stock/42");
    send_described(router(), "/stock/{id}", request).await;
    ```
+
+4. Run `make openapi`, and commit [`openapi.json`](#the-committed-file) with your change.
 
 - **Clients read the `///` comments** of handlers, types and fields. The first paragraph of a handler's comment is its summary, and the rest its description. Put notes for developers in `//` comments.
 - **Declare every response of the handler**, with the content type exactly as it is sent. Declare each one inline, not by reference, or the service panics at startup. Leave out the [shared errors and headers](#api-description), which are added. A handler that [calls an upstream](#when-a-call-fails) declares its 502 and 504, and one with an extractor declares the plain-text rejections, such as the 400 above.
@@ -1040,7 +1064,7 @@ Implement each milestone independently while preserving existing functionality.
   - Exponential backoff and jitter
   - Circuit breakers where justified
 
-- [ ] **API description**
+- [x] **API description**
   - OpenAPI 3.1 generated from the code, at `GET /openapi.json`
   - Checks that endpoints and responses are described
   - `openapi.json` kept in the repository
@@ -1126,6 +1150,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make lint` | Check formatting and run Clippy | Quality gates |
 | `make deny` | Scan dependencies for vulnerabilities, licences, banned crates, and sources | Quality gates |
 | `make check` | Run `lint`, `test`, and `deny` | Quality gates |
+| `make openapi` | Rewrite [`openapi.json`](#the-committed-file) from the code | API description |
 | `make docker-build` | Build the [container image](#container-image) for this machine, or for [another architecture](#architectures) with `PLATFORM=linux/arm64` | Deployment |
 | `make up` / `make down` | Start or stop the containerized service with [Docker Compose](#docker-compose) | Deployment |
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
