@@ -4726,7 +4726,7 @@ mod tests {
             assert!(head.is_object(), "no HEAD {path}");
             // Unique, as OpenAPI requires.
             let id = get["operationId"].as_str().unwrap();
-            assert_eq!(head["operationId"], format!("{id}_head"), "{path}");
+            assert_eq!(head["operationId"], format!("{id}-head"), "{path}");
             for same in ["tags", "parameters"] {
                 assert_eq!(head[same], get[same], "{path} {same}");
             }
@@ -4738,6 +4738,24 @@ mod tests {
         }
         // Only `GET` is also served as `HEAD`.
         assert!(description["paths"]["/test/echo"].get("head").is_none());
+    }
+
+    /// Has a name that the operation ID of a `HEAD` operation must not repeat.
+    #[utoipa::path(get, path = "/test/greet-head", responses((status = 200, description = "Done")))]
+    async fn greet_head() {}
+
+    #[tokio::test]
+    async fn operation_ids_are_unique_whatever_a_handler_is_called() {
+        let _logs = Logs::capture(Level::INFO);
+        let endpoints = endpoints().routes(utoipa_axum::routes!(greet_head));
+
+        let description = description(router_of(endpoints, LARGE)).await;
+
+        let mut ids = HashSet::new();
+        for (name, operation) in operations(&description) {
+            let id = operation["operationId"].as_str().unwrap();
+            assert!(ids.insert(id), "{name} repeats the operation ID {id}");
+        }
     }
 
     /// Takes a body.

@@ -71,8 +71,8 @@ fn add_shared_parts(description: &mut OpenApi) {
 /// Axum also answers `HEAD` with the handler of a `GET` endpoint, and leaves out the body.
 fn head_of(get: &Operation) -> Operation {
     let mut head = get.clone();
-    // Operation IDs must be unique.
-    head.operation_id = head.operation_id.map(|id| format!("{id}_head"));
+    // Operation IDs must be unique, and no function name has a hyphen.
+    head.operation_id = head.operation_id.map(|id| format!("{id}-head"));
     for response in head.responses.responses.values_mut() {
         if let RefOr::T(response) = response {
             response.content.clear();
