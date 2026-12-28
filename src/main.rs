@@ -4714,6 +4714,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn every_get_operation_is_also_described_for_head_without_a_body() {
+        let _logs = Logs::capture(Level::INFO);
+
+        let description = description_with_test_endpoints().await;
+
+        for path in ["/", "/livez", "/readyz", "/test/orders/{id}"] {
+            let get = &description["paths"][path]["get"];
+            let head = &description["paths"][path]["head"];
+            assert!(head.is_object(), "no HEAD {path}");
+            // Unique, as OpenAPI requires.
+            let id = get["operationId"].as_str().unwrap();
+            assert_eq!(head["operationId"], format!("{id}_head"), "{path}");
+            for same in ["tags", "parameters"] {
+                assert_eq!(head[same], get[same], "{path} {same}");
+            }
+            let mut responses = get["responses"].clone();
+            for response in responses.as_object_mut().unwrap().values_mut() {
+                response.as_object_mut().unwrap().remove("content");
+            }
+            assert_eq!(head["responses"], responses, "{path}");
+        }
+        // Only `GET` is also served as `HEAD`.
+        assert!(description["paths"]["/test/echo"].get("head").is_none());
+    }
+
     /// Takes a body.
     #[utoipa::path(
         post,
@@ -4831,11 +4857,13 @@ mod tests {
         // Otherwise a description without request bodies would pass.
         assert!(description["paths"]["/test/echo"]["post"]["requestBody"].is_object());
         for (name, operation) in operations(&description) {
+            // A response to `HEAD` has no body to describe.
+            let is_head = name.starts_with("head ");
             let has_body = operation.get("requestBody").is_some();
             for (status, shared) in [("413", has_body), ("500", true), ("503", true)] {
                 let response = &operation["responses"][status];
                 assert_eq!(response.is_object(), shared, "{name} {status}: {response}");
-                if shared {
+                if shared && !is_head {
                     assert_eq!(
                         response["content"]["application/problem+json"]["schema"]["$ref"],
                         "#/components/schemas/Problem",
@@ -4881,7 +4909,8 @@ mod tests {
         let description = description(router.clone()).await;
         let response = send(router, request).await;
 
-        let operation = &description["paths"][route][method.as_str().to_lowercase()];
+        let operations = &description["paths"][route];
+        let operation = &operations[method.as_str().to_lowercase()];
         assert!(operation.is_object(), "no operation {method} {route}");
         let status = response.status();
         let described = &operation["responses"][status.as_str()];
@@ -4890,6 +4919,12 @@ mod tests {
             "{method} {route} does not describe the status {}",
             status.as_u16()
         );
+        // A response to `HEAD` has the content type of the `GET` response, but no body to describe.
+        let described = if method == Method::HEAD {
+            &operations["get"]["responses"][status.as_str()]
+        } else {
+            described
+        };
         match response.headers().get(header::CONTENT_TYPE) {
             Some(content_type) => {
                 let content_type = content_type.to_str().unwrap();
@@ -4933,9 +4968,12 @@ mod tests {
             (router(), "/readyz", 200),
             (stopping_router(LONG), "/readyz", 503),
         ] {
-            let response = send_described(router, path, request("GET", path)).await;
+            // Axum serves each of these as `HEAD` too.
+            for method in ["GET", "HEAD"] {
+                let response = send_described(router.clone(), path, request(method, path)).await;
 
-            assert_eq!(response.status(), status, "{path}");
+                assert_eq!(response.status(), status, "{method} {path}");
+            }
         }
     }
 

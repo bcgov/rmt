@@ -60,6 +60,25 @@ fn add_shared_parts(description: &mut OpenApi) {
         // After the errors, so that they get the headers too.
         add_id_headers(operation);
     }
+    // Last, so that `HEAD` gets all of the above.
+    for item in description.paths.paths.values_mut() {
+        if item.head.is_none() {
+            item.head = item.get.as_ref().map(head_of);
+        }
+    }
+}
+
+/// Axum also answers `HEAD` with the handler of a `GET` endpoint, and leaves out the body.
+fn head_of(get: &Operation) -> Operation {
+    let mut head = get.clone();
+    // Operation IDs must be unique.
+    head.operation_id = head.operation_id.map(|id| format!("{id}_head"));
+    for response in head.responses.responses.values_mut() {
+        if let RefOr::T(response) = response {
+            response.content.clear();
+        }
+    }
+    head
 }
 
 fn operations(item: &mut PathItem) -> impl Iterator<Item = &mut Operation> {
