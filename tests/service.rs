@@ -8,7 +8,7 @@ mod collector;
 mod http;
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -188,16 +188,19 @@ impl Running {
         assert!(status.success(), "{status}");
     }
 
-    /// Waits for the line, which must be the next one, and returns it.
-    fn wait_for_line(&mut self, message: &str) -> Value {
+    /// Waits for the next line and returns it.
+    fn next_line(&mut self) -> Value {
         let line = self.stdout.recv_timeout(EXIT_TIMEOUT).unwrap();
-        assert!(
-            line.contains(&format!(r#""message":"{message}""#)),
-            "{line}"
-        );
         let value = serde_json::from_str(&line).unwrap();
         self.read.push(line);
         value
+    }
+
+    /// Waits for the line, which must be the next one, and returns it.
+    fn wait_for_line(&mut self, message: &str) -> Value {
+        let line = self.next_line();
+        assert_eq!(line["message"], message, "{line}");
+        line
     }
 
     /// Waits until the service exits by itself. Returns its exit code, which is `None` if a
@@ -276,9 +279,12 @@ fn serve_request(variables: &[(&str, &str)], request: &str) -> (SocketAddr, Stri
         let mut running = Running::start(variables, address.port());
 
         let response = if logs_listening {
-            running
-                .wait_until_listening()
-                .then(|| send(address, request).unwrap())
+            running.wait_until_listening().then(|| {
+                let response = send(address, request).unwrap();
+                // Written from a thread of its own, so it can follow the response.
+                while running.next_line()["message"] != "request" {}
+                response
+            })
         } else {
             first_response(&mut running, address, request)
         };
@@ -545,35 +551,118 @@ fn a_second_signal_during_the_shutdown_delay_stops_the_service_immediately() {
     }
 }
 
-/// Sends requests until the service cannot log one, because the pipe is full.
-fn fill_stdout(address: SocketAddr) {
-    let path = "x".repeat(8 * 1024);
-    let request = format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    for _ in 0..1000 {
-        let mut connection = TcpStream::connect(address).unwrap();
-        connection
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
-        connection.write_all(request.as_bytes()).unwrap();
-        if connection.read(&mut [0]).is_err() {
-            return;
+/// Enough requests that their lines, of over 400 bytes, are several times what the pipe and the
+/// queue of log lines can hold.
+const FLOOD: usize = 30_000;
+
+/// Sends `count` requests over one connection and waits until every one is answered. The
+/// correlation ID of each is its number, from 0, padded to the longest that is kept.
+fn flood(address: SocketAddr, count: usize) {
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut sending = connection.try_clone().unwrap();
+    // On a thread of its own, because the service stops reading if the answers are not read.
+    let sender = thread::spawn(move || {
+        for number in 0..count {
+            let close = if number + 1 == count {
+                "Connection: close\r\n"
+            } else {
+                ""
+            };
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: localhost\r\nX-Correlation-ID: {number:0>128}\r\n\
+                 {close}\r\n"
+            );
+            sending.write_all(request.as_bytes())?;
         }
+        std::io::Result::Ok(())
+    });
+    let mut answers = String::new();
+    connection
+        .read_to_string(&mut answers)
+        .unwrap_or_else(|error| {
+            let answered = answers.matches("HTTP/1.1 200 OK").count();
+            panic!("answered {answered} of {count} requests: {error}")
+        });
+    sender.join().unwrap().unwrap();
+    assert_eq!(answers.matches("HTTP/1.1 200 OK").count(), count);
+}
+
+/// The number of a request of [`flood`], from its line.
+fn flood_number(line: &Value) -> usize {
+    assert_eq!(line["message"], "request", "{line}");
+    line["correlation_id"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_stalled_stdout_stops_neither_requests_nor_health_checks() {
+    let (address, mut running) = start(&[]);
+    let reading = Arc::clone(&running.reading);
+    let stalled = reading.lock().unwrap();
+
+    flood(address, FLOOD);
+    for path in ["/livez", "/readyz"] {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let response = send(address, &request).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{path}: {response}");
     }
-    panic!("stdout is not full");
+    drop(stalled);
+
+    // The lines from the start of the stall, in order, and then how many are missing.
+    let mut kept = 0;
+    let report = loop {
+        let line = running.next_line();
+        if line["message"] == "log lines dropped" {
+            break line;
+        }
+        assert_eq!(flood_number(&line), kept);
+        kept += 1;
+    };
+    assert_eq!(report["level"], "WARN");
+    assert_eq!(report["count"], FLOOD - kept, "{report}");
+
+    // Lines are logged again, and nothing more is said about the dropped ones.
+    assert_greeting(&send(address, GET_ROOT).unwrap());
+    running.wait_for_line("request");
+}
+
+#[test]
+fn no_line_is_dropped_while_stdout_is_read() {
+    let (address, mut running) = start(&[]);
+
+    // More bytes of lines than the queue can hold.
+    flood(address, FLOOD);
+
+    for number in 0..FLOOD {
+        assert_eq!(flood_number(&running.next_line()), number);
+    }
 }
 
 #[test]
 fn a_stalled_stdout_does_not_delay_the_exit() {
-    for (timeout, second_signal) in [("300", false), ("60000", true)] {
+    // With every request finished, the service waits for its last lines until the shutdown
+    // timeout or a second signal.
+    for (timeout, unfinished_request, second_signal, expected) in [
+        ("300", false, false, 0),
+        ("300", true, false, 1),
+        ("60000", false, true, 1),
+    ] {
         let (address, mut running) = start(&[("HTTP_SHUTDOWN_TIMEOUT_MS", timeout)]);
         let reading = Arc::clone(&running.reading);
         let stalled = reading.lock().unwrap();
-        fill_stdout(address);
+        // Far more than the pipe holds, so the service cannot write its last lines.
+        flood(address, 1000);
+        let _unfinished = unfinished_request.then(|| send_unfinished_request(address));
 
+        let started = Instant::now();
         running.signal("TERM");
         thread::sleep(Duration::from_millis(100));
         assert!(TcpStream::connect(address).is_err());
         if second_signal {
+            assert!(running.child.try_wait().unwrap().is_none());
             running.signal("INT");
         }
 
@@ -585,8 +674,53 @@ fn a_stalled_stdout_does_not_delay_the_exit() {
             assert!(Instant::now() < deadline, "still running");
             thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(status.code(), Some(1));
+        assert_eq!(status.code(), Some(expected), "{timeout} {second_signal}");
+        if !second_signal {
+            assert!(started.elapsed() >= Duration::from_millis(300));
+        }
         drop(stalled);
+    }
+}
+
+/// A pipe that nothing reads, already full, so that whoever writes to it waits. Returns its two
+/// ends. Keep the first one until the writing is over.
+fn full_pipe() -> (PipeReader, PipeWriter) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut filling = writer.try_clone().unwrap();
+    // Waits for good once the pipe is full, and ends with an error when the reader is dropped.
+    thread::spawn(move || while filling.write_all(&[b'\n'; 4096]).is_ok() {});
+    thread::sleep(Duration::from_millis(100));
+    (reader, writer)
+}
+
+#[test]
+fn a_stalled_stdout_does_not_keep_a_failed_start_from_exiting() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    for (variable, value, expected) in [
+        ("LOG_LEVEL", "loud", 1),
+        ("HTTP_PORT", &*port, 1),
+        // A panic while the async runtime is built.
+        ("TOKIO_WORKER_THREADS", "0", 101),
+    ] {
+        let (_reader, writer) = full_pipe();
+        let mut child = service(&[(variable, value)])
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("still running with {variable}={value}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(expected), "{variable}={value}");
     }
 }
 

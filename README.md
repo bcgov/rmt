@@ -216,9 +216,9 @@ After an expired timeout or a second signal, traces and metrics that still wait 
 
 Blocking code in a handler cannot be interrupted, but it does not delay the exit. Its request may have no request line.
 
-If nobody reads stdout, for example because a log collector has stalled, the last lines are lost, but the process still exits.
+If nobody reads stdout, for example because a log collector has stalled, the last lines are lost, but the process still exits. It waits for them until the shutdown timeout, and then exits with code 0 if every request finished. A second signal ends the wait with code 1.
 
-After the timeout or a second signal, the process stays for at most 20 milliseconds, so that the requests that it cut off can log their lines. It usually needs far less. Lines are lost only if blocking code is running, requests are slow to cancel, or stdout has stalled.
+After the timeout or a second signal, the process stays for at most 20 milliseconds, so that the requests that it cut off can log their lines. It usually needs far less. Those lines are lost only if blocking code is running, requests are slow to cancel, or stdout has stalled or is too slow.
 
 ### Choosing the shutdown delay
 
@@ -284,14 +284,30 @@ A line can have more fields, also top-level and in `snake_case`:
 | [Exporting telemetry](#when-the-collector-is-unavailable) starts to fail | `WARN` | `telemetry export failed` | `error` |
 | An export succeeds after a failure | `INFO` | `telemetry export recovered` | None |
 | The [flush on shutdown](#graceful-shutdown) fails or runs out of time | `WARN` | `telemetry flush failed` | `error` |
+| Lines were [dropped](#dropped-lines) | `WARN` | `log lines dropped` | `count`: how many |
 
-After either startup error the service exits with code 1 and prints nothing on stderr.
+After either startup error the service exits with code 1 and prints nothing on stderr. Before a failed start or a panic ends the process, it waits at most 1 second for stdout to take its lines.
 
 `LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. The OpenTelemetry library's own lines are hidden at every level, because it would write one for every failed export.
 
+### Dropped lines
+
+No request waits for stdout. Every line goes into a queue, which a thread of its own writes. So the service keeps serving, and answers its [health checks](#health-checks), even if whatever reads stdout stops, such as a stalled log collector.
+
+Up to 4 MiB of lines can wait, over 10,000 request lines. When the queue is full, the newest lines are dropped, until those that wait have been written. A `log lines dropped` line then follows them, with the number in `count`. So the lines from the start of a stall are kept, in order.
+
+Lines are lost:
+
+- When stdout is not read, or is read more slowly than the service logs, for long enough to fill the queue. `LOG_LEVEL=error` also hides the `log lines dropped` line that says so.
+- When the process exits and cannot write what waits: stdout is stalled or too slow, or the platform kills the process.
+- When a single line is longer than 4 MiB.
+- When writing to stdout fails, such as when whatever reads it has gone. Nothing reports this.
+
+These are therefore operational logs, **not an audit trail**. Keep records that must not be lost somewhere that can refuse the request if it cannot store them.
+
 ### Request lines
 
-Every request logs exactly one line, including those for unknown paths and wrong methods. The only exception is a request that a [shutdown](#graceful-shutdown) cuts off but cannot cancel before the process exits:
+Every request logs exactly one line, including those for unknown paths and wrong methods. The exceptions are a line that is [dropped](#dropped-lines), and a request that a [shutdown](#graceful-shutdown) cuts off but cannot cancel before the process exits:
 
 ```json
 {"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","path":"/","status":200}
@@ -322,7 +338,7 @@ Do not use `request_id`, `correlation_id`, `trace_id`, `span_id` or any field in
 
 ### Panics
 
-Every panic logs one `ERROR` line, with the panic message in `error` and its source location in `location`. Rust's plain-text panic output is not printed.
+Every panic logs one `ERROR` line, which can be [dropped](#dropped-lines) like any other, with the panic message in `error` and its source location in `location`. Rust's plain-text panic output is not printed.
 
 ```json
 {"correlation_id":"checkout-42","level":"ERROR","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::logging","timestamp":"2026-12-22T12:00:00.000000Z","error":"index out of bounds: the len is 0 but the index is 0","location":"src/main.rs:58:9","message":"panic"}
