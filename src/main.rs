@@ -656,6 +656,10 @@ mod tests {
                     get(|| async { std::thread::sleep(Duration::from_millis(20)) }),
                 )
                 .route(
+                    "/sub-millisecond",
+                    get(|| async { std::thread::sleep(Duration::from_micros(200)) }),
+                )
+                .route(
                     "/log",
                     get(|| async {
                         let nested = tracing::error_span!("nested", request_id = "nested");
@@ -865,15 +869,14 @@ mod tests {
             .unwrap()
     }
 
-    /// The duration on a request line, checked to have decimals, so that a fast request is not 0.
+    /// The duration on a request line, checked to be a number with up to three decimals. It is 0
+    /// for a request that takes less than a microsecond.
     fn duration_ms(line: &Value) -> f64 {
         let number = &line["duration_ms"];
         assert!(number.is_f64(), "{line}");
-        let duration = number.as_f64().unwrap();
-        assert!(duration > 0.0, "{line}");
         let decimals = number.to_string().split_once('.').unwrap().1.len();
         assert!(decimals <= 3, "{line}");
-        duration
+        number.as_f64().unwrap()
     }
 
     fn header<'a>(response: &'a Response<Body>, name: &str) -> &'a str {
@@ -1100,6 +1103,20 @@ mod tests {
         let line = logs.take_one();
         let duration = duration_ms(&line);
         assert!((20.0..10_000.0).contains(&duration), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_request_faster_than_a_millisecond_does_not_have_a_duration_of_zero() {
+        let logs = Logs::capture(Level::INFO);
+
+        send(
+            router_with_test_routes(),
+            request("GET", "/sub-millisecond"),
+        )
+        .await;
+
+        let line = logs.take_one();
+        assert!(duration_ms(&line) >= 0.2, "{line}");
     }
 
     #[test]
