@@ -85,9 +85,9 @@ const BATCH_SIZE: usize = 512;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 /// What is logged for a response that is not OTLP, such as a web page.
 const UNREADABLE: &str = "the collector's response could not be read";
-/// The most bytes of a text that someone else chose, such as `tracestate`. Bounds the memory of
-/// spans that wait while the collector is down.
-const TEXT_LIMIT: usize = 1024;
+/// The most bytes of the caller's `tracestate` that are kept. Bounds the memory of spans that wait
+/// while the collector is down.
+const TRACESTATE_LIMIT: usize = 1024;
 
 /// The running export of traces and metrics.
 pub struct Telemetry {
@@ -554,8 +554,8 @@ fn caller_context(headers: &HeaderMap) -> Option<Context> {
         .filter(|member| TraceState::from_str(member).is_ok())
         .collect::<Vec<_>>()
         .join(",");
-    // Kept with each waiting span, so bounded like the other text of a client.
-    if state.len() <= TEXT_LIMIT {
+    // Kept with each waiting span, and the caller chooses it, so bounded.
+    if state.len() <= TRACESTATE_LIMIT {
         carrier.insert("tracestate".to_owned(), state);
     }
     let context = TraceContextPropagator::new().extract_with_context(&Context::new(), &carrier);

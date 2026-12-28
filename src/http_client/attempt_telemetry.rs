@@ -1,5 +1,6 @@
 //! The client span and the measurement of one attempt, with the names and attributes of
-//! OpenTelemetry's HTTP conventions. Unlike them, `url.full` has no path.
+//! OpenTelemetry's HTTP conventions. Unlike them, `url.full` has no path, and a method that they
+//! do not know is not kept in `http.request.method_original`.
 
 use std::{mem, time::Instant};
 

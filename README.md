@@ -319,7 +319,7 @@ Every request logs exactly one line, including those for unknown paths and wrong
 - If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out, or when [a call to an upstream](#when-a-call-fails) failed. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
 - `method` is the method, or `_OTHER` for one that OpenTelemetry does not know, by the same rule as in the [metrics](#metrics).
-- `http_route` is the pattern of the matched route, such as `/orders/{id}`, also with [telemetry](#telemetry) off. It is absent if no route matches.
+- `http_route` is the pattern of the matched route, such as `/orders/{id}`, also with [telemetry](#telemetry) off. It is absent if no route matches, and for a service added with `nest_service`, for which Axum gives no pattern.
 - The real path, the query string, headers and bodies are not in the line, because they [may hold personal data or secrets](#secrets-in-logs).
 
 A malformed HTTP request, such as one with oversized headers, is rejected by the HTTP library before it reaches the service. It gets a bare 4xx response, with no request line and no IDs.
@@ -353,7 +353,7 @@ Every panic logs one `ERROR` line, which can be [dropped](#dropped-lines) like a
 
 ### Secrets in logs
 
-The service never logs or traces a request's path, query string, headers or body, or a method that OpenTelemetry does not know, at any `LOG_LEVEL`. Nor does it log or trace the path or query string of a URL that it calls. A new route needs no code for this: requests are identified by its pattern. The exceptions are a valid [correlation ID](#request-and-correlation-ids) and the trace ID of a valid [`traceparent`](#trace-context). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
+The service never logs or traces a request's path, query string or body, or a method that OpenTelemetry does not know, and never logs its headers, at any `LOG_LEVEL`. Nor does it log or trace the path or query string of a URL that it calls. A new route needs no code for this: requests are identified by its pattern. The exceptions are a valid [correlation ID](#request-and-correlation-ids) and the trace ID of a valid [`traceparent`](#trace-context). A span also gets the rest of the caller's [trace context](#trace-context). Tests check this, but they cannot check the code you add, and nothing is redacted. So there is one rule:
 
 **Never put a secret, or request data that may hold one, in any of these places:**
 
@@ -378,7 +378,7 @@ When the input may be secret, replace such an error with one that you write, ins
 let pin: u16 = serde_json::from_str(&stored).map_err(|_| "the stored PIN is not a number")?;
 ```
 
-Axum writes a line at `TRACE` when an extractor rejects a request, and its text can quote the input: `Path` a segment of the path, and `Json` and `Query`, if you enable their Axum features, the body and the query string. So these lines, with the target `axum::rejection`, are hidden at every `LOG_LEVEL`. The response to the client still says why.
+Axum writes a line at `TRACE` when an extractor rejects a request, and its text can quote the input: `Path` a segment of the path, and `Json` and `Query`, if you enable their Axum features, the body and the query string. So these lines, with the target `axum::rejection`, are hidden at every `LOG_LEVEL`. The response to the client still says why. A handler that takes the rejection itself, such as with `Result<Path<u16>, PathRejection>`, must not use `?` on it: `error` in the request line would then quote the input.
 
 ## Telemetry
 

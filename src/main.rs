@@ -1094,6 +1094,7 @@ mod tests {
         for (level, logged) in [(Level::TRACE, true), (Level::DEBUG, false)] {
             let logs = Logs::capture(level);
 
+            // As a library would, because no request here makes one log only at `TRACE`.
             tracing::trace!(target: "hyper_util::client::legacy::pool", "library");
 
             assert_eq!(logs.take().len(), usize::from(logged), "{level}");
@@ -1363,11 +1364,9 @@ mod tests {
                 assert!(line.as_object_mut().unwrap().remove(name).is_some());
             }
             let span = spans.take_one();
-            let names: Vec<_> = attributes(&span)
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-            sent.push((line, span.name, names));
+            let mut kept = attributes(&span);
+            kept.retain(|(name, _)| !["request_id", "correlation_id"].contains(&name.as_str()));
+            sent.push((line, span.name, kept));
         }
 
         assert_eq!(sent[0], sent[1]);
