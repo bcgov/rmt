@@ -83,9 +83,14 @@ where
         .with_writer(writer)
         .flatten_event(true)
         .with_current_span(false)
-        .with_span_list(false);
+        .with_span_list(false)
+        .with_target(false);
     let fields = json.inner_layer_mut();
-    fields.add_static_field("service", env!("CARGO_PKG_NAME").into());
+    // The names are part of the contract: see ADR 0008.
+    fields.add_static_field("service_name", env!("CARGO_PKG_NAME").into());
+    fields.add_static_field("service_version", env!("CARGO_PKG_VERSION").into());
+    // The module that wrote the line, which `tracing` calls its target.
+    fields.with_target("logger");
     fields.add_from_span("request_id", |span| {
         kept(span, |ids: &RequestIds| ids.request_id.clone())
     });

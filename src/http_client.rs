@@ -476,7 +476,7 @@ impl Drop for RetryLog<'_> {
         tracing::warn!(
             upstream = self.upstream,
             attempts = self.progress.attempts,
-            status,
+            http_response_status_code = status,
             error,
             "upstream call retried"
         );

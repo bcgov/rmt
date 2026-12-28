@@ -341,7 +341,7 @@ fn serve_request(variables: &[(&str, &str)], request: &str) -> (SocketAddr, Stri
             running.wait_until_listening().then(|| {
                 let response = send(address, request).unwrap();
                 // Written from a thread of its own, so it can follow the response.
-                while running.next_line()["message"] != "request" {}
+                while running.next_line()["message"] != "http request" {}
                 response
             })
         } else {
@@ -375,7 +375,7 @@ fn assert_listening_and_request_lines(address: SocketAddr, lines: &[Value]) {
     assert_eq!(lines[0]["message"], "listening");
     assert_eq!(lines[0]["address"], address.to_string());
     assert_eq!(lines[1]["level"], "INFO");
-    assert_eq!(lines[1]["message"], "request");
+    assert_eq!(lines[1]["message"], "http request");
 }
 
 #[test]
@@ -426,9 +426,8 @@ fn query_headers_and_body_are_not_logged_at_the_most_verbose_level() {
             "{response}"
         );
         assert!(
-            lines
-                .iter()
-                .any(|line| line["message"] == "request" && line["status"] == status),
+            lines.iter().any(|line| line["message"] == "http request"
+                && line["http_response_status_code"] == status),
             "{lines:?}"
         );
         for line in lines {
@@ -451,7 +450,7 @@ fn a_clients_path_and_method_reach_no_log_line_and_no_span() {
 
     let request_lines: Vec<_> = lines
         .iter()
-        .filter(|line| line["message"] == "request")
+        .filter(|line| line["message"] == "http request")
         .collect();
     assert_eq!(request_lines.len(), 2, "{lines:?}");
     for line in &lines {
@@ -550,7 +549,7 @@ fn the_shutdown_timeout_is_read_from_its_variable_and_cuts_off_connections() {
         messages(&lines),
         [
             "listening",
-            "request",
+            "http request",
             "shutting down",
             "shutdown timed out"
         ]
@@ -564,7 +563,7 @@ fn a_second_signal_of_either_kind_stops_the_service_immediately() {
     for (name, signal) in [("TERM", "SIGTERM"), ("INT", "SIGINT")] {
         let (address, mut running) = start(&[]);
         let _unfinished = send_unfinished_request(address);
-        running.wait_for_line("request");
+        running.wait_for_line("http request");
 
         running.signal("TERM");
         running.wait_for_line("shutting down");
@@ -576,7 +575,7 @@ fn a_second_signal_of_either_kind_stops_the_service_immediately() {
             messages(&lines),
             [
                 "listening",
-                "request",
+                "http request",
                 "shutting down",
                 "shutdown interrupted"
             ]
@@ -607,12 +606,12 @@ fn the_shutdown_delay_is_read_from_its_variable_and_keeps_the_port_open() {
         [
             "listening",
             "shutting down",
-            "request",
-            "request",
+            "http request",
+            "http request",
             "stopped"
         ]
     );
-    assert_eq!(lines[3]["status"], 503);
+    assert_eq!(lines[3]["http_response_status_code"], 503);
     assert_eq!(lines[3]["level"], "INFO");
 }
 
@@ -678,7 +677,7 @@ fn flood(address: SocketAddr, count: usize) {
 
 /// The number of a request of [`flood`], from its line.
 fn flood_number(line: &Value) -> usize {
-    assert_eq!(line["message"], "request", "{line}");
+    assert_eq!(line["message"], "http request", "{line}");
     line["correlation_id"].as_str().unwrap().parse().unwrap()
 }
 
@@ -712,7 +711,7 @@ fn a_stalled_stdout_stops_neither_requests_nor_health_checks() {
 
     // Lines are logged again, and nothing more is said about the dropped ones.
     assert_greeting(&send(address, GET_ROOT).unwrap());
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
 }
 
 #[test]
@@ -967,7 +966,7 @@ fn a_request_arrives_at_the_collector_as_a_span_of_this_service() {
         assert_greeting(&responses[0]);
         assert_eq!(
             messages(&lines),
-            ["listening", "request", "shutting down", "stopped"]
+            ["listening", "http request", "shutting down", "stopped"]
         );
         let exports = collector.resource_spans();
         assert_eq!(exports.len(), instances.len() + 1);
@@ -1075,7 +1074,7 @@ fn without_an_endpoint_nothing_is_exported() {
 
     assert_eq!(
         messages(&lines),
-        ["listening", "request", "shutting down", "stopped"]
+        ["listening", "http request", "shutting down", "stopped"]
     );
     assert!(collector.exports().is_empty());
 }
@@ -1243,7 +1242,7 @@ fn the_log_level_does_not_change_traces_and_exports_are_not_logged() {
         ("error", &[][..]),
         (
             "trace",
-            &["listening", "request", "shutting down", "stopped"],
+            &["listening", "http request", "shutting down", "stopped"],
         ),
     ] {
         let collector = Collector::start();
@@ -1321,7 +1320,7 @@ fn assert_flush_failed(lines: &[Value], error: &str) {
         messages(lines),
         [
             "listening",
-            "request",
+            "http request",
             "shutting down",
             "telemetry flush failed",
             "stopped"
@@ -1347,7 +1346,7 @@ fn a_second_signal_stops_the_service_while_the_collector_stalls() {
     let (_listener, endpoint) = stalled_collector();
     let (address, mut running) = start(&[(ENDPOINT, &endpoint)]);
     send(address, GET_ROOT).unwrap();
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
     running.signal("TERM");
     running.wait_for_line("shutting down");
     // The flush has started, because nothing else is left to wait for.
@@ -1363,7 +1362,7 @@ fn a_second_signal_stops_the_service_while_the_collector_stalls() {
         messages(&lines),
         [
             "listening",
-            "request",
+            "http request",
             "shutting down",
             "shutdown interrupted"
         ]
@@ -1406,7 +1405,7 @@ fn a_request_with_a_traceparent_continues_the_callers_trace() {
     assert_eq!(hex(&spans[0].trace_id), "4bf92f3577b34da6a3ce929d0e0e4736");
     assert_eq!(hex(&spans[0].parent_span_id), "00f067aa0ba902b7");
     assert_eq!(spans[0].trace_state, "vendor=state-marker");
-    let line = lines.iter().find(|line| line["message"] == "request");
+    let line = lines.iter().find(|line| line["message"] == "http request");
     let line = line.unwrap();
     assert_eq!(line["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
     assert_eq!(line["span_id"], hex(&spans[0].span_id));
@@ -1428,17 +1427,17 @@ fn an_outage_is_logged_once_when_it_starts_and_once_when_it_ends() {
     assert_greeting(&send(service, GET_ROOT).unwrap());
     let response = send(service, ready).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-    running.wait_for_line("request");
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
+    running.wait_for_line("http request");
     let failure = running.wait_for_line("telemetry export failed");
     // A second export fails too, without a line.
     assert_greeting(&send(service, GET_ROOT).unwrap());
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
     thread::sleep(Duration::from_secs(6));
 
     let collector = Collector::serve_on(TcpListener::bind(address).unwrap());
     assert_greeting(&send(service, GET_ROOT).unwrap());
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
     let recovery = running.wait_for_line("telemetry export recovered");
     running.signal("TERM");
 
@@ -1511,16 +1510,16 @@ fn an_outage_lasts_while_the_collector_rejects_spans() {
     let (address, mut running) = start(&[(ENDPOINT, &collector.endpoint())]);
 
     send(address, GET_ROOT).unwrap();
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
     let failure = running.wait_for_line("telemetry export failed");
     send(address, GET_ROOT).unwrap();
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
     thread::sleep(Duration::from_secs(6));
     // A warning, with nothing rejected, is a success.
     collector.answer_partial_success(0, "slow down");
     send(address, GET_ROOT).unwrap();
     // Had the second export counted as a success, the recovery would be logged before this.
-    running.wait_for_line("request");
+    running.wait_for_line("http request");
     running.wait_for_line("telemetry export recovered");
 
     let error = failure["error"].as_str().unwrap();

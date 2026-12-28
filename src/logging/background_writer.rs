@@ -16,7 +16,7 @@ use super::subscriber;
 /// The most bytes of log lines that can wait to be written. Further lines are dropped.
 ///
 /// Counted in bytes, because a line with the text of an error can have any length. 4 MiB holds
-/// over 10,000 request lines, which rides out a short pause of whatever reads stdout, and is
+/// about 9,000 request lines or more, which rides out a short pause of whatever reads stdout, and is
 /// little next to the memory that a container usually has.
 pub const QUEUE_LIMIT: usize = 4 * 1024 * 1024;
 

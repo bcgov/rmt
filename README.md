@@ -115,8 +115,8 @@ Every setting follows the same rules:
 - Each invalid variable is [logged](#logging) on its own `ERROR` line, with its name in `variable` and the format it needs in `expected`. The rejected value, which may be secret, is never logged.
 
 ```json
-{"level":"ERROR","service":"rmt","target":"rmt","timestamp":"2026-12-22T12:00:00.000000Z","expected":"must be an IPv4 or IPv6 address","message":"invalid configuration","variable":"HTTP_HOST"}
-{"level":"ERROR","service":"rmt","target":"rmt","timestamp":"2026-12-22T12:00:00.000010Z","expected":"must be a whole number from 1 to 65535","message":"invalid configuration","variable":"HTTP_PORT"}
+{"level":"ERROR","logger":"rmt","service_name":"rmt","service_version":"0.1.0","timestamp":"2026-12-22T12:00:00.000000Z","expected":"must be an IPv4 or IPv6 address","message":"invalid configuration","variable":"HTTP_HOST"}
+{"level":"ERROR","logger":"rmt","service_name":"rmt","service_version":"0.1.0","timestamp":"2026-12-22T12:00:00.000010Z","expected":"must be a whole number from 1 to 65535","message":"invalid configuration","variable":"HTTP_PORT"}
 ```
 
 Name a new variable after the capability it configures, not after the service: see [ADR 0001](docs/adr/0001-environment-variable-names.md).
@@ -205,7 +205,7 @@ A second signal of either kind stops the service immediately, also during the de
 | The timeout expired | `shutdown timed out` | 1 |
 | A second signal arrived | `shutdown interrupted` | 1 |
 
-Code 1 means that work may have been lost. A request cut off before its response was ready has one at `WARN`, without a `status`.
+Code 1 means that work may have been lost. A request cut off before its response was ready has one at `WARN`, without an `http_response_status_code`.
 
 These are not waited for:
 
@@ -253,9 +253,10 @@ The service logs to stdout, from the moment it starts, as one flat JSON object p
 |---|---|
 | `timestamp` | When the line was written, in RFC 3339 and UTC |
 | `level` | `ERROR`, `WARN`, `INFO`, `DEBUG` or `TRACE` |
-| `message` | What happened |
-| `service` | The Cargo package name |
-| `target` | The module that wrote the line |
+| `message` | What happened, as a fixed text in the service's own lines |
+| `service_name` | The Cargo package name |
+| `service_version` | The Cargo package version |
+| `logger` | The module that wrote the line |
 
 If [telemetry](#telemetry) is on, every line written during a request, except a [health check](#health-checks), also has these:
 
@@ -266,6 +267,11 @@ If [telemetry](#telemetry) is on, every line written during a request, except a 
 
 A request whose caller says that it is [not sampled](#trace-context) has them too, because another service may have logged the same trace ID. No span with its `span_id` is exported.
 
+The names and the values of `message` are a contract, which dashboards and alerts can rely on: to rename a field or reword a message breaks them. [ADR 0008](docs/adr/0008-log-schema-from-opentelemetry-names.md) explains the names. A field that does not apply is absent, never `null`, and the order of the fields has no meaning.
+
+- **Raise the version in `Cargo.toml` for each release.** Otherwise `service_version` is the same before and after, and tells nothing.
+- **No line says which environment it is from**, such as production or test. The platform or the collector knows it, and adds it, for example as `deployment.environment.name`.
+
 A line can have more fields, also top-level and in `snake_case`:
 
 | Event | Level | `message` | Extra fields |
@@ -274,14 +280,14 @@ A line can have more fields, also top-level and in `snake_case`:
 | A variable is invalid | `ERROR` | `invalid configuration` | `variable`, `expected` |
 | The thread that writes the log cannot be started | `ERROR` | `cannot start log writer` | `error` |
 | The port cannot be opened | `ERROR` | `cannot open port` | `address`, `error` |
-| A request ends | See [Request lines](#request-lines) | `request` | `method`, `http_route`, `status`, `duration_ms`, `error` |
+| A request ends | See [Request lines](#request-lines) | `http request` | `http_request_method`, `http_route`, `http_response_status_code`, `duration_ms`, `error` |
 | A connection fails, or its [headers time out](#header-timeout) | `DEBUG` | `connection closed` | `error` |
 | `SIGTERM` or `SIGINT` starts a [graceful shutdown](#graceful-shutdown) | `INFO` | `shutting down` | `signal` |
 | Every request has finished, and the service exits | `INFO` | `stopped` | None |
 | The shutdown timeout expires | `WARN` | `shutdown timed out` | `connections`: how many were cut off |
 | A second signal arrives | `WARN` | `shutdown interrupted` | `signal`, `connections` |
 | Code panics | `ERROR` | `panic` | `error`, `location` |
-| A [call to an upstream](#retries) that was retried ends | `WARN` | `upstream call retried` | `upstream`: its host and port. `attempts`. `status`, or `error` if the call failed |
+| A [call to an upstream](#retries) that was retried ends | `WARN` | `upstream call retried` | `upstream`: its host and port. `attempts`. `http_response_status_code`, or `error` if the call failed |
 | [Exporting telemetry](#when-the-collector-is-unavailable) starts to fail | `WARN` | `telemetry export failed` | `error` |
 | An export succeeds after a failure | `INFO` | `telemetry export recovered` | None |
 | The [flush on shutdown](#graceful-shutdown) fails or runs out of time | `WARN` | `telemetry flush failed` | `error` |
@@ -291,11 +297,33 @@ After any of these three startup errors the service exits with code 1 and prints
 
 `LOG_LEVEL` hides every line less severe than its value, from the service and its libraries alike. `RUST_LOG` has no effect. Two kinds of lines from libraries are hidden at every level: the OpenTelemetry library's own, because it would write one for every failed export, and Axum's about [rejected requests](#secrets-in-logs), which can quote them.
 
+Do not use `timestamp`, `level`, `message`, `service_name`, `service_version`, `logger`, `request_id`, `correlation_id`, `trace_id` or `span_id` as a field name in a log call: the line would have the same key twice.
+
+### Mapping to OpenTelemetry
+
+A collector that reads these lines can turn them into OpenTelemetry's log records:
+
+| Field | In OpenTelemetry |
+|---|---|
+| `timestamp` | `Timestamp` |
+| `level` | `SeverityText` |
+| `message` | `Body` |
+| `logger` | The name of the instrumentation scope |
+| `service_name` | The resource attribute `service.name` |
+| `service_version` | The resource attribute `service.version` |
+| `trace_id` | `TraceId` |
+| `span_id` | `SpanId` |
+| `http_request_method` | The attribute `http.request.method` |
+| `http_route` | The attribute `http.route` |
+| `http_response_status_code` | The attribute `http.response.status_code` |
+
+Keep every other field as an attribute with its own name. That includes `duration_ms`: OpenTelemetry's durations are in seconds, as in the [metrics](#metrics).
+
 ### Dropped lines
 
 No request waits for stdout. Every line goes into a queue, which a thread of its own writes. So the service keeps serving, and answers its [health checks](#health-checks), even if whatever reads stdout stops, such as a stalled log collector.
 
-Up to 4 MiB of lines can wait, over 10,000 request lines. When the queue is full, the newest lines are dropped, until those that wait have been written. A `log lines dropped` line then follows them, with the number in `count`. So the lines from the start of a stall are kept, in order.
+Up to 4 MiB of lines can wait, about 9,000 request lines or more. When the queue is full, the newest lines are dropped, until those that wait have been written. A `log lines dropped` line then follows them, with the number in `count`. So the lines from the start of a stall are kept, in order.
 
 Lines are lost:
 
@@ -311,14 +339,14 @@ These are therefore operational logs, **not an audit trail**. Keep records that 
 Every request logs exactly one line, including those for unknown paths and wrong methods. The exceptions are a line that is [dropped](#dropped-lines), and a request that a [shutdown](#graceful-shutdown) cuts off but cannot cancel before the process exits:
 
 ```json
-{"correlation_id":"checkout-42","level":"INFO","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::request_log","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":3,"message":"request","method":"GET","http_route":"/","status":200}
+{"correlation_id":"checkout-42","level":"INFO","logger":"rmt::request_log","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service_name":"rmt","service_version":"0.1.0","timestamp":"2026-12-22T12:00:00.000000Z","duration_ms":0.327,"http_request_method":"GET","http_response_status_code":200,"http_route":"/","message":"http request"}
 ```
 
 - The level is `ERROR` for a 5xx status, except the 503 from `/readyz` during a [shutdown](#graceful-shutdown), which is expected and logged at `INFO` with no `error`. It is `DEBUG` for a successful [health check](#health-checks) and `INFO` for any other.
-- `duration_ms` is in whole milliseconds, and ends when the response is ready to send, not when its body has been sent.
-- If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `status`.
+- `duration_ms` is in milliseconds, with up to three decimals, and ends when the response is ready to send, not when its body has been sent.
+- If the client disconnects, or a [shutdown](#graceful-shutdown) cuts the request off, before the response is ready, the level is `WARN` and there is no `http_response_status_code`.
 - `error` is present only when a handler returned an unexpected error, panicked or timed out, or when [a call to an upstream](#when-a-call-fails) failed. For an unexpected error it has the full chain of causes, outermost first, separated by `: `. A returned error has no separate line, but a [panic](#panics) does.
-- `method` is the method, or `_OTHER` for one that OpenTelemetry does not know, by the same rule as in the [metrics](#metrics).
+- `http_request_method` is the method, or `_OTHER` for one that OpenTelemetry does not know, by the same rule as in the [metrics](#metrics).
 - `http_route` is the pattern of the matched route, such as `/orders/{id}`, also with [telemetry](#telemetry) off. It is absent if no route matches, and for a service added with `nest_service`, for which Axum gives no pattern.
 - The real path, the query string, headers and bodies are not in the line, because they [may hold personal data or secrets](#secrets-in-logs).
 
@@ -337,14 +365,12 @@ An absent, invalid or repeated correlation ID is replaced by a generated one. A 
 
 A task started with `tokio::spawn` does not inherit the IDs. Add `.instrument(tracing::Span::current())` to its future to keep them.
 
-Do not use `request_id`, `correlation_id`, `trace_id`, `span_id` or any field in the [first table](#logging) as a field name in a log call: the line would have the same key twice.
-
 ### Panics
 
 Every panic logs one `ERROR` line, which can be [dropped](#dropped-lines) like any other, with the panic message in `error` and its source location in `location`. Rust's plain-text panic output is not printed.
 
 ```json
-{"correlation_id":"checkout-42","level":"ERROR","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::logging","timestamp":"2026-12-22T12:00:00.000000Z","error":"index out of bounds: the len is 0 but the index is 0","location":"src/main.rs:58:9","message":"panic"}
+{"correlation_id":"checkout-42","level":"ERROR","logger":"rmt::logging","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service_name":"rmt","service_version":"0.1.0","timestamp":"2026-12-22T12:00:00.000000Z","error":"index out of bounds: the len is 0 but the index is 0","location":"src/main.rs:58:9","message":"panic"}
 ```
 
 - A panic in a handler returns a 500 [error response](#error-responses), and the service keeps running. Its request line is also at `ERROR`, with `the handler panicked` in `error`. This is the only case with two `ERROR` lines.
@@ -380,6 +406,16 @@ let pin: u16 = serde_json::from_str(&stored).map_err(|_| "the stored PIN is not 
 
 Axum writes a line at `TRACE` when an extractor rejects a request, and its text can quote the input: `Path` a segment of the path, and `Json` and `Query`, if you enable their Axum features, the body and the query string. So these lines, with the target `axum::rejection`, are hidden at every `LOG_LEVEL`. The response to the client still says why. A handler that takes the rejection itself, such as with `Result<Path<u16>, PathRejection>`, must not use `?` on it: `error` in the request line would then quote the input.
 
+### Accepted risks
+
+Nothing is redacted, so sensitive data can still reach the logs or traces in these ways. Judge them before you use the template for a system that holds such data.
+
+| Risk | Why it is accepted | What you can do |
+|---|---|---|
+| The text of an error or a panic can hold the input of a library, and `error` has it as it is | Without the cause, most failures cannot be diagnosed, and automatic redaction is unreliable | Replace an error whose input may be secret, as shown above |
+| A caller can put a personal number, such as a tax number, in a [correlation ID](#request-and-correlation-ids), which is logged and traced | The ID exists to follow a caller's operation through the services | Agree with callers what it holds, or replace it at a proxy |
+| Any client can send a [`traceparent`](#trace-context), and so choose the trace ID that is logged, or keep its request out of the traces. With it, a `tracestate` of the client's own text reaches the collector | A trace has to continue from the services that call this one | Remove the trace context headers at a proxy if your clients are not trusted |
+
 ## Telemetry
 
 The service can push [telemetry](GLOSSARY.md) to an [OpenTelemetry](https://opentelemetry.io) collector. It sends [traces](#traces) and [metrics](#metrics). Set the collector's address to turn it on:
@@ -401,8 +437,8 @@ Every export names the service that sent it:
 
 | Attribute | Value |
 |---|---|
-| `service.name` | The Cargo package name, the same as `service` in the [logs](#logging) |
-| `service.version` | The Cargo package version |
+| `service.name` | The Cargo package name, the same as `service_name` in the [logs](#logging) |
+| `service.version` | The Cargo package version, the same as `service_version` |
 | `service.instance.id` | A random UUID for each process |
 | `telemetry.sdk.language`, `telemetry.sdk.name`, `telemetry.sdk.version` | The OpenTelemetry library |
 
@@ -720,7 +756,7 @@ When the attempts run out, the call returns the last response as a normal respon
 A call that was retried logs one line at `WARN` when it ends, also if it succeeds or is cancelled, so that a weakening upstream shows even with [telemetry](#telemetry) off. A call with one attempt does not.
 
 ```json
-{"correlation_id":"checkout-42","level":"WARN","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service":"rmt","target":"rmt::http_client","timestamp":"2026-12-22T12:00:00.000000Z","attempts":2,"message":"upstream call retried","status":200,"upstream":"127.0.0.1:9000"}
+{"correlation_id":"checkout-42","level":"WARN","logger":"rmt::http_client","request_id":"01a29f82-de98-708f-9998-7f62ba247e9f","service_name":"rmt","service_version":"0.1.0","timestamp":"2026-12-22T12:00:00.000000Z","attempts":2,"http_response_status_code":200,"message":"upstream call retried","upstream":"127.0.0.1:9000"}
 ```
 
 The library may also send a request again by itself: if a reused connection turns out to be closed before any of the request was sent, it opens a new one. This cannot be turned off, and does not count as an attempt.
@@ -736,7 +772,7 @@ The library may also send a request again by itself: if a reused connection turn
 | The connection, attempt or call timeout expired | 504 |
 | Any other, such as a refused connection, a body over the limit or a status that `require_success` rejects | 502 |
 
-The cause is never in the response. It is in `error` of the [request line](#request-lines). If a call that was [retried](#retries) got no response, the `error` of its warning has the cause too. A status that `require_success` rejects is a response, so the warning has only its `status`.
+The cause is never in the response. It is in `error` of the [request line](#request-lines). If a call that was [retried](#retries) got no response, the `error` of its warning has the cause too. A status that `require_success` rejects is a response, so the warning has only its `http_response_status_code`.
 
 The cause looks like this:
 

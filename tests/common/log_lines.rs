@@ -35,6 +35,12 @@ fn assert_common_fields(line: &Value) {
         "{line}"
     );
     assert!(!text("message").is_empty(), "{line}");
-    assert_eq!(text("service"), env!("CARGO_PKG_NAME"));
-    assert!(!text("target").is_empty(), "{line}");
+    assert_eq!(text("service_name"), env!("CARGO_PKG_NAME"));
+    assert_eq!(text("service_version"), env!("CARGO_PKG_VERSION"));
+    assert!(!text("logger").is_empty(), "{line}");
+    // Replaced by `service_name` and `logger`, which are not written alongside them.
+    assert!(!fields.contains_key("service"), "{line}");
+    assert!(!fields.contains_key("target"), "{line}");
+    // A field that does not apply is absent.
+    assert!(!fields.values().any(Value::is_null), "{line}");
 }
