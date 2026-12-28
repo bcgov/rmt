@@ -16,7 +16,7 @@ unexport DOCKER_DEFAULT_PLATFORM
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
 IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
-.PHONY: run test lint deny check docker-build up down infra-up infra-down test-integration
+.PHONY: run test openapi lint deny check docker-build up down infra-up infra-down test-integration
 
 # Values in .env override the shell's. Only this target and `up` read the file.
 run:
@@ -24,6 +24,18 @@ run:
 
 test:
 	cargo test --locked
+
+# The generator is an ignored test, so that the service needs no option for it. `make test` fails
+# while openapi.json is out of date. Cargo succeeds when a name matches no test, so this target
+# also checks that the generator ran.
+OPENAPI_TEST := tests::write_openapi_json
+openapi:
+	cargo test --locked --bins -- --ignored --exact $(OPENAPI_TEST)
+	@cargo test --locked --quiet --bins -- --ignored --exact $(OPENAPI_TEST) --list | \
+		grep -qx '$(OPENAPI_TEST): test' || { \
+		echo "No ignored test is named $(OPENAPI_TEST), so openapi.json was not written." >&2; \
+		exit 1; \
+	}
 
 lint:
 	cargo fmt --all -- --check

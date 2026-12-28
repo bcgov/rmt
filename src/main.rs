@@ -4685,6 +4685,40 @@ mod tests {
         assert_eq!(series[0].label("http.route"), Some("/openapi.json"));
     }
 
+    /// The committed copy of the description, for reviewers and client developers.
+    const OPENAPI_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json");
+
+    /// What `openapi.json` should hold: the description, over several lines so that a change to
+    /// the API shows as a change to a few of them.
+    async fn openapi_file_content() -> String {
+        let _logs = Logs::capture(Level::INFO);
+        let description = description(router()).await;
+        serde_json::to_string_pretty(&description).unwrap() + "\n"
+    }
+
+    /// What `make openapi` runs. Ignored, so that `make test` never changes the file.
+    /// The `Makefile` names this test: if it is renamed, the command fails until that name follows.
+    #[tokio::test]
+    #[ignore = "writes openapi.json: run `make openapi`"]
+    async fn write_openapi_json() {
+        std::fs::write(OPENAPI_FILE, openapi_file_content().await).unwrap();
+    }
+
+    #[tokio::test]
+    async fn openapi_json_is_up_to_date() {
+        let expected = openapi_file_content().await;
+
+        let committed = std::fs::read_to_string(OPENAPI_FILE).unwrap_or_else(|error| {
+            panic!("cannot read openapi.json: {error}. Write it with `make openapi`.")
+        });
+
+        // Not `assert_eq!`, which would print both files.
+        assert!(
+            committed == expected,
+            "openapi.json is out of date. Rewrite it with `make openapi`."
+        );
+    }
+
     /// The schema of this content of a response, following its reference.
     fn schema<'a>(
         description: &'a Value,
