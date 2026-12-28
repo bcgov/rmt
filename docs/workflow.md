@@ -59,6 +59,6 @@ codex review --base main
 
 Paste the findings into the ticket's session and have it fix the important ones.
 
-**7. Merge.** Once continuous integration passes, merge the pull request in Gitea. Then go back to step 4 for the next ticket.
+**7. Merge.** Once continuous integration passes, merge the pull request in Gitea. A pull request that changes only Markdown files has no run to wait for. Then go back to step 4 for the next ticket.
 
 The last ticket's pull request also ticks the milestone in the README roadmap and closes the spec issue.

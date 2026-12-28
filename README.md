@@ -1051,7 +1051,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only: the [local collector](#local-collector) | Observability |
 
-Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration`, and builds the `arm64` image, on every pull request to `main`, and again on `main` after each merge.
+Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration`, and builds the `arm64` image, on every pull request to `main`, and again on `main` after each merge. It skips a pull request or a merge that changes only Markdown files (`*.md`), which neither the build nor any test reads. `make deny` does not run for one either, so a new advisory is first seen on the next change to another file.
 
 ### Local workflow
 
