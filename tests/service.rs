@@ -10,9 +10,10 @@ mod http;
 use std::{
     io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -119,6 +120,20 @@ fn a_port_that_cannot_be_opened_is_logged() {
     assert!(is_port_taken(&lines[0]), "{lines:?}");
 }
 
+/// Waits for the process to exit by itself. Returns `None` if it has not within `limit`.
+fn exit_status(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A started service. Stops when dropped, so that a failing test does not leave it running.
 struct Running {
     child: Child,
@@ -206,14 +221,8 @@ impl Running {
     /// Waits until the service exits by itself. Returns its exit code, which is `None` if a
     /// signal ended it, and its log lines.
     fn wait_for_exit(mut self) -> (Option<i32>, Vec<Value>) {
-        let deadline = Instant::now() + EXIT_TIMEOUT;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "still running: {:?}", self.read);
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = exit_status(&mut self.child, EXIT_TIMEOUT)
+            .unwrap_or_else(|| panic!("still running: {:?}", self.read));
         let (lines, stderr) = self.stop_and_read();
         assert_eq!(stderr, "");
         (status.code(), lines)
@@ -666,14 +675,8 @@ fn a_stalled_stdout_does_not_delay_the_exit() {
             running.signal("INT");
         }
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = running.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "still running");
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status =
+            exit_status(&mut running.child, Duration::from_secs(2)).expect("still running");
         assert_eq!(status.code(), Some(expected), "{timeout} {second_signal}");
         if !second_signal {
             assert!(started.elapsed() >= Duration::from_millis(300));
@@ -687,10 +690,24 @@ fn a_stalled_stdout_does_not_delay_the_exit() {
 fn full_pipe() -> (PipeReader, PipeWriter) {
     let (reader, writer) = std::io::pipe().unwrap();
     let mut filling = writer.try_clone().unwrap();
+    let filled = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&filled);
     // Waits for good once the pipe is full, and ends with an error when the reader is dropped.
-    thread::spawn(move || while filling.write_all(&[b'\n'; 4096]).is_ok() {});
-    thread::sleep(Duration::from_millis(100));
-    (reader, writer)
+    thread::spawn(move || {
+        while filling.write_all(&[b'\n'; 4096]).is_ok() {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // The pipe is full once the writing has started and then stopped.
+    let mut before = 0;
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        let now = filled.load(Ordering::Relaxed);
+        if now > 0 && now == before {
+            return (reader, writer);
+        }
+        before = now;
+    }
 }
 
 #[test]
@@ -709,16 +726,9 @@ fn a_stalled_stdout_does_not_keep_a_failed_start_from_exiting() {
             .spawn()
             .unwrap();
 
-        let deadline = Instant::now() + EXIT_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!("still running with {variable}={value}");
-            }
-            thread::sleep(Duration::from_millis(5));
+        let Some(status) = exit_status(&mut child, EXIT_TIMEOUT) else {
+            let _ = child.kill();
+            panic!("still running with {variable}={value}");
         };
         assert_eq!(status.code(), Some(expected), "{variable}={value}");
     }
