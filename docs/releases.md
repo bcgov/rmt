@@ -112,6 +112,16 @@ The logic is in `scripts/check-release.sh` and `scripts/create-release.sh`, whic
 
 **A published version is never moved, reused or overwritten**, because people may already use it. The workflow never changes an existing release either.
 
+## Repository settings
+
+Git does not keep these, so an administrator sets them in Gitea once for each repository:
+
+| Setting | Value | Why |
+|---|---|---|
+| Merge styles of pull requests | Only "Create merge commit" | The [changelog draft](#prepare-a-release) misses a squash or a rebase |
+| Protected tags | `v*`, which only the maintainer may push | A version tag starts a release |
+| Maximum token permissions for Actions, only if they are customised here or for the owner | Releases: Write | Otherwise, creating the release fails with status 403 |
+
 ## In a new service
 
 A service built from RMT starts its own history:
@@ -126,3 +136,5 @@ A service built from RMT starts its own history:
 
    Started from RMT 0.1.0.
    ```
+
+3. Change the [repository settings](#repository-settings) in Gitea. A new repository allows every merge style and protects no tag.
