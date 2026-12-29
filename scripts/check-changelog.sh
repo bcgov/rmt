@@ -13,23 +13,31 @@ fail() {
 }
 
 # The version of the package, not of a dependency that has a table of its own. TOML allows comments
-# after a table's name, and single quotes.
+# after a table's name, and single quotes. A multi-line string could hold a line that looks like the
+# version, so one that comes first is refused.
 version=$(awk -F "[\"']" '
+	/"""|\047\047\047/ { print "multi-line"; exit }
 	/^[ \t]*\[/ { package = ($0 ~ /^[ \t]*\[package\][ \t]*(#.*)?$/) }
 	package && /^[ \t]*version[ \t]*=/ { print $2; exit }
 ' Cargo.toml)
 [ -n "$version" ] ||
 	fail "Cargo.toml: cannot read the version. Set \`version = \"X.Y.Z\"\` in [package]."
+[ "$version" != multi-line ] ||
+	fail "Cargo.toml: there is a multi-line string before the version. Move [package] to the top, with \`version\` as its first key."
 
 # The newest heading, then each line with a TODO in its section. A `##` line in a fenced code block
 # is an example, not a heading. A heading can be indented, or have a tab after `##`, so such lines
-# are found too, and then rejected for their form.
+# are found too, and then rejected for their form. As in Markdown, four spaces make a line code, so
+# it opens and closes no block.
 section=
 if [ -f CHANGELOG.md ]; then
+	comment=$(awk '/<!--/ { print FNR; exit }' CHANGELOG.md)
+	[ -z "$comment" ] ||
+		fail "CHANGELOG.md: line $comment has an HTML comment, which could hide a section. Remove it."
 	section=$(awk '
 		{
 			text = $0
-			sub(/^[ \t]+/, "", text)
+			sub(/^ ? ? ?/, "", text)
 			if (fence != "") {
 				# Closed by at least as many of the same character, and nothing else.
 				if (index(text, fence) == 1 && text ~ /^(`+|~+)[ \t]*$/) fence = ""

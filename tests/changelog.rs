@@ -280,3 +280,68 @@ fn a_cargo_toml_without_a_version_of_its_own_fails() {
         "Cargo.toml: cannot read the version. Set `version = \"X.Y.Z\"` in [package].",
     );
 }
+
+/// Such a string can hold a line that looks like the version.
+#[test]
+fn a_multiline_string_before_the_version_fails() {
+    for (index, cargo_toml) in [
+        "[package]\ndescription = \"\"\"\nversion = \"0.2.0\"\n\"\"\"\nversion = \"0.3.0\"\n",
+        "[package]\ndescription = '''\nversion = \"0.2.0\"\n'''\nversion = \"0.3.0\"\n",
+        "[a]\nb = \"\"\"\n[package]\nversion = \"0.2.0\"\n\"\"\"\n[package]\nversion = \"0.3.0\"\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let directory = directory(&format!("multiline-{index}"));
+        fs::write(directory.join("Cargo.toml"), cargo_toml).unwrap();
+        fs::write(directory.join("CHANGELOG.md"), CHANGELOG).unwrap();
+
+        assert_fails(
+            &run(&directory, &[]),
+            "Cargo.toml: there is a multi-line string before the version. Move [package] to the \
+             top, with `version` as its first key.",
+        );
+    }
+}
+
+#[test]
+fn a_multiline_string_after_the_version_passes() {
+    let directory = directory("multiline-after");
+    fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nversion = \"0.2.0\"\ndescription = \"\"\"\nversion = \"0.3.0\"\n\"\"\"\n",
+    )
+    .unwrap();
+    fs::write(directory.join("CHANGELOG.md"), CHANGELOG).unwrap();
+
+    assert_passes(&run(&directory, &[]));
+}
+
+#[test]
+fn an_html_comment_fails() {
+    let changelog = "<!--\n## 0.2.0 - 2026-02-01\n-->\n\n## 0.1.0 - 2026-01-01\n";
+
+    assert_fails(
+        &check("html-comment", changelog, &[]),
+        "CHANGELOG.md: line 1 has an HTML comment, which could hide a section. Remove it.",
+    );
+}
+
+#[test]
+fn a_fence_indented_by_four_spaces_is_not_one() {
+    // It does not close a code block, so the `##` line is still an example.
+    let changelog = "## 0.2.0 - 2026-02-01\n\n```\n    ```\n## Example\n```\n\nTODO\n";
+    assert_fails(
+        &check("indented-close", changelog, &[]),
+        "CHANGELOG.md: the section for 0.2.0 still has a TODO. Do what each one asks, then remove \
+         it:\nline 8: TODO",
+    );
+
+    // It does not open one, so the next heading is the newest.
+    let changelog = format!("Text\n\n    ```\n\n## 0.3.0 - 2026-03-01\n\n```\n```\n\n{CHANGELOG}");
+    assert_fails(
+        &check("indented-open", &changelog, &[]),
+        "CHANGELOG.md: the newest section is for 0.3.0, but Cargo.toml has 0.2.0. Add a section \
+         for 0.2.0 at the top, or set the version in Cargo.toml to 0.3.0.",
+    );
+}

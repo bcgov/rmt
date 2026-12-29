@@ -1047,7 +1047,9 @@ Only the latest version gets fixes. Every release is tagged on `main`, and there
 
 - there is no version section, or the newest heading does not have that form;
 - the newest version is not the one in `Cargo.toml`;
-- the newest section still has a `TODO`.
+- the newest section still has a `TODO`;
+- the changelog has an HTML comment (`<!--`), which could hide a section;
+- `Cargo.toml` has a multi-line string before the package's version, which the check cannot read reliably.
 
 Between releases, both files keep the last released version. The check is `scripts/check-changelog.sh`. Given a tag, as in `sh scripts/check-changelog.sh v0.1.0`, it also checks that the tag is exactly `vX.Y.Z` with that version.
 
