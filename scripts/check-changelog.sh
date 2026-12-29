@@ -12,13 +12,40 @@ fail() {
 	exit 1
 }
 
-# The version of the package, not of a dependency that has a table of its own.
-version=$(awk -F '"' '/^\[/ { package = ($0 == "[package]") } package && /^version *=/ { print $2; exit }' Cargo.toml)
+# The version of the package, not of a dependency that has a table of its own. TOML allows comments
+# after a table's name, and single quotes.
+version=$(awk -F "[\"']" '
+	/^[ \t]*\[/ { package = ($0 ~ /^[ \t]*\[package\][ \t]*(#.*)?$/) }
+	package && /^[ \t]*version[ \t]*=/ { print $2; exit }
+' Cargo.toml)
+[ -n "$version" ] ||
+	fail "Cargo.toml: cannot read the version. Set \`version = \"X.Y.Z\"\` in [package]."
 
-heading=
+# The newest heading, then each line with a TODO in its section. A `##` line in a fenced code block
+# is an example, not a heading. A heading can be indented, or have a tab after `##`, so such lines
+# are found too, and then rejected for their form.
+section=
 if [ -f CHANGELOG.md ]; then
-	heading=$(awk '/^## / { print; exit }' CHANGELOG.md)
+	section=$(awk '
+		{
+			text = $0
+			sub(/^[ \t]+/, "", text)
+			if (fence != "") {
+				# Closed by at least as many of the same character, and nothing else.
+				if (index(text, fence) == 1 && text ~ /^(`+|~+)[ \t]*$/) fence = ""
+			} else if (text ~ /^```+[^`]*$/ || text ~ /^~~~+/) {
+				match(text, /^(`+|~+)/)
+				fence = substr(text, 1, RLENGTH)
+			} else if ($0 ~ /^ ? ? ?##([ \t]|$)/) {
+				if (++sections == 1) print
+				next
+			}
+		}
+		sections == 1 && /TODO/ { print "line " FNR ": " $0 }
+	' CHANGELOG.md)
 fi
+heading=$(printf '%s\n' "$section" | sed -n 1p)
+todos=$(printf '%s\n' "$section" | sed 1d)
 [ -n "$heading" ] ||
 	fail "CHANGELOG.md: there is no version section. Add one headed \`## $version - YYYY-MM-DD\`."
 printf '%s\n' "$heading" | grep -Eqx '## [0-9]+\.[0-9]+\.[0-9]+ - [0-9]{4}-[0-9]{2}-[0-9]{2}' ||
@@ -29,7 +56,6 @@ newest=${newest%% *}
 [ "$newest" = "$version" ] ||
 	fail "CHANGELOG.md: the newest section is for $newest, but Cargo.toml has $version. Add a section for $version at the top, or set the version in Cargo.toml to $newest."
 
-todos=$(awk '/^## / { sections++ } sections == 1 && /TODO/ { print "line " FNR ": " $0 }' CHANGELOG.md)
 [ -z "$todos" ] ||
 	fail "CHANGELOG.md: the section for $version still has a TODO. Do what each one asks, then remove it:
 $todos"

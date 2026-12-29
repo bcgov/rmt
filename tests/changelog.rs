@@ -199,3 +199,84 @@ fn a_tag_for_another_version_fails() {
 fn the_repository_passes() {
     assert_passes(&run(Path::new(env!("CARGO_MANIFEST_DIR")), &[]));
 }
+
+#[test]
+fn a_heading_in_a_code_block_does_not_end_the_newest_section() {
+    for (index, (open, close)) in [
+        ("```markdown", "```"),
+        ("  ~~~", "  ~~~"),
+        // A longer fence, around an example that has a fence of its own.
+        ("````markdown\n```", "```\n````"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let section = format!("## 0.2.0 - 2026-02-01\n\n{open}\n## Example\n{close}\n");
+        let changelog = format!("{section}\n## 0.1.0 - 2026-01-01\n\n- TODO\n");
+        assert_passes(&check(&format!("fence-{index}"), &changelog, &[]));
+
+        let changelog = format!("{section}TODO\n");
+        let output = check(&format!("fence-todo-{index}"), &changelog, &[]);
+        assert_eq!(output.status.code(), Some(1), "{open:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).ends_with(": TODO\n"),
+            "{open:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn a_heading_in_a_code_block_is_not_the_newest() {
+    let changelog = format!("```\n## Example\n```\n\n{CHANGELOG}");
+
+    assert_passes(&check("fence-first", &changelog, &[]));
+}
+
+/// Markdown also reads these as headings, so they must not be passed over.
+#[test]
+fn a_newest_heading_with_other_spacing_fails() {
+    for (test, heading) in [
+        ("tab", "##\t0.3.0 - 2026-03-01"),
+        ("indented", "  ## 0.3.0 - 2026-03-01"),
+        ("bare", "##"),
+    ] {
+        assert_fails(
+            &check(test, &format!("{heading}\n\n{CHANGELOG}"), &[]),
+            &format!(
+                "CHANGELOG.md: the newest section is headed `{heading}`. Head it \
+                 `## 0.2.0 - YYYY-MM-DD`."
+            ),
+        );
+    }
+}
+
+#[test]
+fn other_ways_to_write_the_version_in_cargo_toml_are_read() {
+    for (test, cargo_toml) in [
+        ("comment", "[package] # About\nversion = \"0.2.0\" # Next\n"),
+        ("single-quotes", "[package]\nversion = '0.2.0'\n"),
+        ("indented", "  [package]\n  version=\"0.2.0\"\n"),
+    ] {
+        let directory = directory(test);
+        fs::write(directory.join("Cargo.toml"), cargo_toml).unwrap();
+        fs::write(directory.join("CHANGELOG.md"), CHANGELOG).unwrap();
+
+        assert_passes(&run(&directory, &[]));
+    }
+}
+
+#[test]
+fn a_cargo_toml_without_a_version_of_its_own_fails() {
+    let directory = directory("workspace-version");
+    fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nversion.workspace = true\n",
+    )
+    .unwrap();
+    fs::write(directory.join("CHANGELOG.md"), CHANGELOG).unwrap();
+
+    assert_fails(
+        &run(&directory, &[]),
+        "Cargo.toml: cannot read the version. Set `version = \"X.Y.Z\"` in [package].",
+    );
+}
