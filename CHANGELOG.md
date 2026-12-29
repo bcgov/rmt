@@ -2,7 +2,7 @@
 
 What changed in each version of RMT, newest first. The README says what counts as a breaking change.
 
-## 0.1.0 - 2026-12-28
+## 0.1.0 - 2026-12-29
 
 The first version of RMT, a template for microservices in Rust.
 
