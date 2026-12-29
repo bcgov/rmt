@@ -1095,12 +1095,12 @@ A release starts with a pull request that raises the version. Anyone can prepare
 
 ### Release a version
 
-Once the release pull request is merged, the maintainer tags its merge commit and pushes the tag. Nobody else pushes version tags:
+Once the release pull request is merged, the maintainer tags its merge commit and pushes the tag. Nobody else pushes version tags. Name the commit, because `main` can have moved on since: the notes would lack what was merged later, and so would the next draft.
 
 ```sh
 git switch main && git pull
-git log -1   # The merge commit of the release pull request
-git tag vX.Y.Z
+git log --first-parent --oneline   # Find the merge commit of the release pull request
+git tag vX.Y.Z <merge commit>
 git push origin vX.Y.Z
 ```
 
@@ -1118,7 +1118,7 @@ The logic is in `scripts/check-release.sh` and `scripts/create-release.sh`, whic
 |---|---|
 | The run failed for a temporary reason, such as a download, and there is no release | Run it again in Gitea |
 | The last step failed without an answer from Gitea | Look in Gitea: the release may exist. If it does, nothing is left to do. Otherwise run it again. |
-| The tag is wrong or a check fails, and there is no release | Delete the tag with `git push --delete origin vX.Y.Z` and `git tag --delete vX.Y.Z`. Fix the cause, then tag again. |
+| The tag is wrong or a check fails, and there is no release | Cancel the run if it is still going, because it could create the release just after you delete the tag. Delete the tag with `git push --delete origin vX.Y.Z` and `git tag --delete vX.Y.Z`. Fix the cause, then tag again. |
 | The version has a release, but something in it is wrong | Release the fix as a new version |
 | Only the notes of a release are wrong | Correct them in both Gitea and the changelog |
 

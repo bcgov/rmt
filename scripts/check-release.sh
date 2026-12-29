@@ -27,16 +27,6 @@ on_main=$(git rev-list --first-parent refs/remotes/origin/main --)
 printf '%s\n' "$on_main" | grep -x "$commit" >/dev/null ||
 	fail "The tag $tag is not on a commit of main. Delete it, and tag the merge commit of the release pull request."
 
-# Asks the remote, because the tag could have been deleted or pushed again since the checkout. An
-# annotated tag also has a line for its commit, which ends in ^{} and comes last.
-remote=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
-tagged=$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$tag" '
-	$2 == ref || $2 == ref "^{}" { commit = $1 }
-	END { print commit }
-')
-[ "$tagged" = "$commit" ] ||
-	fail "The tag $tag is no longer on commit $commit, which this run checks. If it was pushed again, use the run that this started."
-
 response=$(mktemp)
 trap 'rm -f "$response"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -48,3 +38,14 @@ case $status in
 	*) fail "Cannot tell whether $tag has a release. Gitea answered with status $status:
 $(cat "$response")" ;;
 esac
+
+# Asks the remote, because the tag could have been deleted or pushed again since the checkout. This
+# comes last, to leave as little time as possible before create-release.sh creates the release. An
+# annotated tag also has a line for its commit, which ends in ^{} and comes last.
+remote=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
+tagged=$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$tag" '
+	$2 == ref || $2 == ref "^{}" { commit = $1 }
+	END { print commit }
+')
+[ "$tagged" = "$commit" ] ||
+	fail "The tag $tag is no longer on commit $commit, which this run checks. If it was pushed again, use the run that this started."

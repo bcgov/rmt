@@ -69,7 +69,9 @@ impl Checkout {
             .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("NO_PROXY", "*");
+            // curl prefers the lower-case name.
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*");
         for role in ["AUTHOR", "COMMITTER"] {
             command
                 .env(format!("GIT_{role}_NAME"), "Test")
