@@ -1048,7 +1048,7 @@ Only the latest version gets fixes. Every release is tagged on `main`, and there
 - there is no version section, or the newest heading does not have that form;
 - the newest version is not the one in `Cargo.toml`;
 - the newest section still has a `TODO`;
-- the changelog has an HTML comment (`<!--`), which could hide a section;
+- the changelog has an HTML comment (`<!--`), which could hide a section, or a code block that is not closed, for the same reason;
 - `Cargo.toml` has a multi-line string before the package's version, which the check cannot read reliably.
 
 Between releases, both files keep the last released version. The check is `scripts/check-changelog.sh`. Given a tag, as in `sh scripts/check-changelog.sh v0.1.0`, it also checks that the tag is exactly `vX.Y.Z` with that version.
@@ -1088,6 +1088,7 @@ A release starts with a pull request that raises the version. Anyone can prepare
 
 - An entry in the first three parts is the title without its type and scope. Rewrite it for the people who use the service, who have not seen the pull request.
 - If the changelog already has the version, the command fails and changes nothing.
+- While it runs, it writes `CHANGELOG.md.new`. If that file exists already, the command fails and leaves it alone.
 - **Merge pull requests with a merge commit, and keep the first line that Gitea suggests for it.** The titles and numbers come from that line. A merge commit with another text is listed as it is under **Other**, but a squash or a rebase leaves the pull request out.
 
 ### In a new service

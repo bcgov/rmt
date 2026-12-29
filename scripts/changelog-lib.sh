@@ -31,7 +31,7 @@ changelog_headings() {
 	comment=$(awk '/<!--/ { print FNR; exit }' CHANGELOG.md)
 	[ -z "$comment" ] ||
 		fail "CHANGELOG.md: line $comment has an HTML comment, which could hide a section. Remove it."
-	awk '
+	found=$(awk '
 		{
 			text = $0
 			sub(/^ ? ? ?/, "", text)
@@ -41,9 +41,17 @@ changelog_headings() {
 			} else if (text ~ /^```+[^`]*$/ || text ~ /^~~~+/) {
 				match(text, /^(`+|~+)/)
 				fence = substr(text, 1, RLENGTH)
+				opened = FNR
 			} else if ($0 ~ /^ ? ? ?##([ \t]|$)/) {
-				print FNR ":" $0
+				headings = headings FNR ":" $0 "\n"
 			}
 		}
-	' CHANGELOG.md
+		END { printf "%s", (fence == "" ? headings : "unclosed " opened) }
+	' CHANGELOG.md)
+	case $found in
+	"unclosed "*)
+		fail "CHANGELOG.md: the code block that starts at line ${found#unclosed } is not closed, which could hide a section. Close it."
+		;;
+	esac
+	printf '%s\n' "$found"
 }

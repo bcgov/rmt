@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 const CARGO_TOML: &str = "[package]\nname = \"sample\"\nversion = \"0.2.0\"\n";
@@ -367,6 +367,8 @@ fn merges_with_another_message_are_listed_to_sort_out() {
     repository
         .merge_with("Merge pull request 'feat: two' (#3) from feat/3-slug into main (hotfix)");
     repository.merge_with("feat: three (#4)");
+    repository.merge_with("Merge branch 'feat/5-slug' with four (#5)");
+    repository.merge_with("Merge remote-tracking branch 'origin/main' with five (#6)");
 
     let changelog = repository.draft();
 
@@ -374,6 +376,8 @@ fn merges_with_another_message_are_listed_to_sort_out() {
         changelog.contains(
             "### Added\n\n- one (#2)\n\n### Other\n\nTODO: move each entry to a part above or \
              delete it, then delete this part.\n\n\
+             - Merge remote-tracking branch 'origin/main' with five (#6)\n\
+             - Merge branch 'feat/5-slug' with four (#5)\n\
              - feat: three (#4)\n\
              - Merge pull request 'feat: two' (#3) from feat/3-slug into main (hotfix)\n\n## 0.1.0"
         ),
@@ -387,12 +391,13 @@ fn any_type_and_scope_with_an_exclamation_mark_is_breaking() {
     repository.merge(2, "build-deps!: one");
     repository.merge(3, "ci2(a(b))!: two");
     repository.merge(4, "Feat(a, b/c)!: three");
+    repository.merge(5, "fix(http::client)!: four (a): b");
 
     let changelog = repository.draft();
 
     assert!(
         changelog.contains(
-            "### Breaking changes\n\n- three (#4). TODO: say what to do.\n- two (#3). TODO: say \
+            "### Breaking changes\n\n- four (a): b (#5). TODO: say what to do.\n- three (#4). TODO: say what to do.\n- two (#3). TODO: say \
              what to do.\n- one (#2). TODO: say what to do.\n\n## 0.1.0"
         ),
         "{changelog}"
@@ -406,4 +411,85 @@ fn titles_are_utf_8_whatever_git_is_set_to_print() {
     repository.git(&["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
 
     assert!(repository.draft().contains("- naïve (#2)\n"));
+}
+
+/// Their numbers belong to the fork.
+#[test]
+fn pull_requests_merged_in_a_fork_are_not_listed() {
+    let repository = Repository::new("fork");
+    repository.merge(2, "feat: one");
+    repository.git(&["switch", "--quiet", "--create", "fork"]);
+    repository.git(&["branch", "--quiet", "--force", "main", "HEAD"]);
+    repository.git(&["switch", "--quiet", "main"]);
+    repository.merge(900, "feat: merged in the fork");
+    // `main` was the fork's until here. Now it is the upstream's again, which merges the fork's.
+    repository.git(&["branch", "--quiet", "--move", "main", "forks-main"]);
+    repository.git(&["branch", "--quiet", "--move", "fork", "main"]);
+    repository.git(&["switch", "--quiet", "main"]);
+    let message = "Merge pull request 'feat: two' (#3) from fork:main into main";
+    repository.git(&[
+        "merge",
+        "--quiet",
+        "--no-ff",
+        "--message",
+        message,
+        "forks-main",
+    ]);
+
+    let changelog = repository.draft();
+
+    assert!(
+        changelog.contains("### Added\n\n- two (#3)\n- one (#2)\n\n## 0.1.0"),
+        "{changelog}"
+    );
+}
+
+#[test]
+fn a_file_of_another_run_is_kept() {
+    let repository = Repository::new("other-run");
+    repository.merge(2, "feat: add a thing");
+    repository.write("CHANGELOG.md.new", "Mine\n");
+
+    repository.assert_fails(
+        "CHANGELOG.md.new exists. Another run may be writing it. If none is, delete or move the \
+         file.",
+    );
+
+    let kept = fs::read_to_string(repository.0.join("CHANGELOG.md.new")).unwrap();
+    assert_eq!(kept, "Mine\n");
+}
+
+#[test]
+fn runs_at_the_same_time_add_one_section() {
+    let repository = Repository::new("concurrent");
+    repository.merge(2, "feat: add a thing");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/draft-changelog.sh");
+
+    let runs: Vec<_> = (0..8)
+        .map(|_| {
+            let mut command = repository.command("sh");
+            command.arg(script).stdout(Stdio::null());
+            command.stderr(Stdio::null()).spawn().unwrap()
+        })
+        .collect();
+    let succeeded = runs
+        .into_iter()
+        .filter_map(|mut run| run.wait().unwrap().success().then_some(()))
+        .count();
+
+    assert_eq!(succeeded, 1);
+    assert_eq!(repository.changelog().matches("## 0.2.0").count(), 1);
+    assert!(!repository.0.join("CHANGELOG.md.new").exists());
+}
+
+#[test]
+fn a_code_block_that_is_not_closed_fails() {
+    let repository = Repository::new("unclosed");
+    repository.merge(2, "feat: add a thing");
+    repository.write("CHANGELOG.md", "# Changelog\n\n```\nExample\n");
+
+    repository.assert_fails(
+        "CHANGELOG.md: the code block that starts at line 3 is not closed, which could hide a \
+         section. Close it.",
+    );
 }
