@@ -24,6 +24,8 @@ on:
       - "GLOSSARY.md"
       - "README.md"
       - "*/**.md"
+  # release.yaml runs these jobs for a version tag.
+  workflow_call:
 
 env:
   RUSTUP_VERSION: 1.29.4

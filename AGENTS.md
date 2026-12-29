@@ -14,6 +14,8 @@ For the commands a person types to plan and build a milestone, see [`docs/workfl
 
 Use Conventional Commits for commit messages and pull request titles. A pull request with a [breaking change](README.md#breaking-changes) has `!` in its title, such as `feat!:`, and says in its description what to do.
 
+You may prepare a [release pull request](README.md#prepare-a-release), but never push a version tag or create a release: only the maintainer does.
+
 Never print or commit credentials. Name the variable or file that holds one instead of showing its value.
 
 ## Agent skills
