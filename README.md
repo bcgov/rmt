@@ -103,10 +103,15 @@ About the project:
 |---|---|
 | [Roadmap](docs/roadmap.md) | Milestones, and how optional capabilities fit in |
 | [Goals and scope](docs/goals.md) | Objectives, the other templates, and work with AI agents |
+| [Contributing](docs/contributing.md) | How to change RMT: branches, tests and pull requests |
 | [Milestone workflow](docs/workflow.md) | How a milestone is planned and built |
 | [Decisions](docs/adr) | Why things are as they are |
 | [Glossary](GLOSSARY.md) | The terms that these documents use |
 | [Changelog](CHANGELOG.md) | What changed in each version |
+
+## Contributing
+
+Start from an issue, work on a branch, and open a pull request that passes `make check`. The [contributing guide](docs/contributing.md) has the steps.
 
 ## Design Principles
 
