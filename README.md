@@ -26,7 +26,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 
 ## Current Status
 
-The first ten milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [metrics](#metrics) of durations, with a [local collector](#local-collector) to look at them. There is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives) and appears in the traces and metrics. An [API description](#api-description) in OpenAPI is generated from the code, and [kept in the repository](#the-committed-file). Later milestones are listed in the [roadmap](#roadmap).
+The first eleven milestones are complete: a minimal HTTP service that responds to `GET /`, quality gates that developers and continuous integration both run through the `Makefile`, [configuration](#configuration) through validated environment variables, structured [logging](#logging) with consistent [error responses](#error-responses), a [minimal security baseline](#security-baseline), a service lifecycle with [health checks](#health-checks) and [graceful shutdown](#graceful-shutdown), and a tested [container image](#container-image) that [Docker Compose](#docker-compose) runs locally. The service also sends [telemetry](#telemetry): [traces](#traces) and [metrics](#metrics) of durations, with a [local collector](#local-collector) to look at them. There is an [HTTP client](#http-client) for calling other services, with time limits and bounded retries, which [passes on the correlation ID and the trace](#what-an-upstream-receives) and appears in the traces and metrics. An [API description](#api-description) in OpenAPI is generated from the code, and [kept in the repository](#the-committed-file). [Releases](#releases) have a version, a changelog and a Gitea release that a version tag creates; the first is `0.1.0`. Later milestones are listed in the [roadmap](#roadmap).
 
 ## First Milestone
 
@@ -1198,7 +1198,7 @@ Implement each milestone independently while preserving existing functionality.
   - Checks that endpoints and responses are described
   - `openapi.json` kept in the repository
 
-- [ ] **Releases**
+- [x] **Releases**
   - Semantic versioning, with a rule for what counts as a breaking change
   - Changelog drafted from pull request titles and edited by a person
   - Check that the tag, `Cargo.toml` and changelog agree
