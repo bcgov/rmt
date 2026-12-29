@@ -16,7 +16,7 @@ unexport DOCKER_DEFAULT_PLATFORM
 IMAGE_TAG := $(IMAGE)$(if $(PLATFORM),:$(notdir $(PLATFORM)))
 IMAGE_ID_FILE := target/docker-image-id$(if $(PLATFORM),-$(notdir $(PLATFORM)))
 
-.PHONY: run test openapi lint deny check docker-build up down infra-up infra-down test-integration
+.PHONY: run test openapi changelog lint deny check docker-build up down infra-up infra-down test-integration
 
 # Values in .env override the shell's. Only this target and `up` read the file.
 run:
@@ -36,6 +36,10 @@ openapi:
 		echo "No ignored test is named $(OPENAPI_TEST), so openapi.json was not written." >&2; \
 		exit 1; \
 	}
+
+# Adds a section for the version in Cargo.toml, for a person to edit.
+changelog:
+	sh scripts/draft-changelog.sh
 
 lint:
 	cargo fmt --all -- --check
