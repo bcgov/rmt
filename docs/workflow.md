@@ -67,4 +67,4 @@ The last ticket's pull request also ticks the milestone in the README roadmap an
 
 A release fits between two tickets, or after the last one of a milestone: when `main` has changes that users should get, and no pull request is open that belongs with them. It is not a step of every milestone.
 
-Give it an issue and a branch like any other change, and follow [Prepare a release](../README.md#prepare-a-release). An agent can do this up to the pull request. When you review it, check that the version number fits the changes, that each breaking change says what to do, and that nothing else was merged since the draft.
+Give it an issue and a branch like any other change, and follow [Prepare a release](../README.md#prepare-a-release). An agent can do this up to the pull request. When you review it, check that the version number fits the changes, that each breaking change says what to do, and that nothing else was merged since the draft. After the merge, [release the version](../README.md#release-a-version) by pushing its tag. Only you do this, never an agent.

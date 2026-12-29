@@ -1,0 +1,63 @@
+name: release
+
+# Creates the Gitea release of a version tag, after checking the tagged commit like a pull request.
+# The pattern also matches tags that are no version, such as v1 or v1/x, so that they are rejected
+# instead of ignored.
+on:
+  push:
+    tags:
+      - "v**"
+
+# For the job's own token. Only the job that creates the release may write, and only releases.
+permissions:
+  contents: read
+
+jobs:
+  # Takes seconds, so that a wrong tag does not wait for the slow checks.
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      # Before the checkout, which needs Git to get the history.
+      - name: Install system packages
+        run: |
+          sudo=""
+          if [ "$(id -u)" -ne 0 ]; then sudo="sudo"; fi
+          $sudo apt-get update
+          $sudo apt-get install -y --no-install-recommends ca-certificates curl git
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: sh scripts/check-release.sh "$GITHUB_REF_NAME"
+
+  checks:
+    needs: tag
+    uses: ./.gitea/workflows/ci.yaml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      releases: write
+    steps:
+      - name: Install system packages
+        run: |
+          sudo=""
+          if [ "$(id -u)" -ne 0 ]; then sudo="sudo"; fi
+          $sudo apt-get update
+          $sudo apt-get install -y --no-install-recommends ca-certificates curl git
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Checks the tag again, because it can have changed since.
+      - name: Create the release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: sh scripts/create-release.sh "$GITHUB_REF_NAME"

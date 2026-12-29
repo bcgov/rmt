@@ -21,3 +21,4 @@ The first version of RMT, a template for microservices in Rust.
 - `make` targets for formatting, linting, tests and dependency scanning, which continuous integration runs
 - A test that fails if the changelog and the package version disagree
 - `make changelog`, which drafts the notes of a version from the titles of merged pull requests
+- A workflow that checks a version tag, and creates its Gitea release with the notes from the changelog
