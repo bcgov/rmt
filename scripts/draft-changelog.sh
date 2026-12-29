@@ -44,22 +44,42 @@ shallow=$(git rev-parse --is-shallow-repository)
 [ "$shallow" != true ] ||
 	fail "This clone has only part of the history. Run \`git fetch --unshallow --tags\` first."
 
-# The highest version that is tagged in the history of this commit.
-tag=$(git for-each-ref --merged HEAD --sort=-version:refname --format='%(refname)' 'refs/tags/v*' |
-	sed 's|^refs/tags/||' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sed -n 1p)
+# The commits that were made on main, or on this branch since it left main: the first parents from
+# HEAD, from main and from the branch that main tracks, which can be newer. Those of a pull request
+# are not among them. They can have merges and tags of their own, even of a fork.
+main=$(git for-each-ref --format='%(refname) %(upstream)' refs/heads/main)
+tips=HEAD
+for ref in ${main:-refs/remotes/origin/main}; do
+	if git rev-parse --quiet --verify "$ref^{commit}" >/dev/null; then tips="$tips $ref"; fi
+done
+# shellcheck disable=SC2086 # One argument for each.
+mainline=$(git rev-list --first-parent $tips --)
 
-# The first line of each merge commit into main, newest first. Commits come before their parents, so
-# one pass can follow the first parents from HEAD. A pull request's own commits are never reached:
-# they can have merges of their own, even of a fork's pull requests. Only a merge of main, such as
-# into a release branch, is followed on every side, and is not printed.
-commits=$(git log --topo-order --no-show-signature --encoding=UTF-8 --format='%H %P%n%s' \
+# The highest version that is tagged on one of them, in the history of HEAD. An annotated tag has the
+# commit in its third field.
+tags=$(git for-each-ref --merged HEAD --sort=-version:refname \
+	--format='%(refname) %(objectname) %(*objectname)' 'refs/tags/v*')
+tag=$(printf '%s\n\n%s\n' "$mainline" "$tags" | awk '
+	!listed { if ($0 == "") listed = 1; else mainline[$0]; next }
+	!found && $1 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ && ((NF > 2 ? $3 : $2) in mainline) {
+		found = 1
+		print substr($1, length("refs/tags/") + 1)
+	}
+')
+
+# The first line of each merge commit among them since then, newest first. A merge of main itself,
+# such as into a release branch, is left out.
+merges=$(git log --merges --topo-order --no-show-signature --encoding=UTF-8 --format='%H %P%n%s' \
 	${tag:+"^refs/tags/$tag"} HEAD)
-subjects=$(printf '%s\n' "$commits" | awk '
-	NR % 2 { count = split($0, hashes, " "); next }
-	NR == 2 || (hashes[1] in reached) {
-		of_main = ($0 ~ /^Merge (remote-tracking )?branch \047([^ \047]*\/)?main\047( of [^ ]+)?( into [^ ]+)?$/)
-		for (i = 2; i <= (of_main ? count : 2); i++) reached[hashes[i]]
-		if (count > 2 && !of_main) print
+subjects=$(printf '%s\n\n%s\n' "$mainline" "$merges" | awk '
+	!listed { if ($0 == "") listed = 1; else mainline[$0]; next }
+	!hashes { hashes = $0; next }
+	{
+		count = split(hashes, hash, " ")
+		hashes = ""
+		wanted = (hash[1] in mainline)
+		for (i = 3; i <= count; i++) if (hash[i] in mainline) wanted = 0
+		if (wanted) print
 	}
 ')
 
@@ -108,6 +128,13 @@ section=$(
 		}
 	'
 )
+
+# At the end of the changelog, the section could become part of a code block.
+if [ -z "$headings" ]; then
+	probe=$({ cat CHANGELOG.md; printf '\n## \n'; } | headings_of)
+	[ -n "$probe" ] ||
+		fail "CHANGELOG.md: the last code block is not closed, so a new section would be part of it. Close it."
+fi
 
 # Above the newest section, or at the end if there is none.
 printf '%s\n' "$section" | awk -v newest="${headings%%:*}" '

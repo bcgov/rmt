@@ -489,7 +489,71 @@ fn a_code_block_that_is_not_closed_fails() {
     repository.write("CHANGELOG.md", "# Changelog\n\n```\nExample\n");
 
     repository.assert_fails(
-        "CHANGELOG.md: the code block that starts at line 3 is not closed, which could hide a \
-         section. Close it.",
+        "CHANGELOG.md: the last code block is not closed, so a new section would be part of it. Close \
+         it.",
+    );
+}
+
+/// Whatever the merges are called, `main` is the branch of that name, or the one that it tracks.
+#[test]
+fn a_release_branch_that_merged_main_lists_its_pull_requests() {
+    for (test, tracked) in [("sync-local", false), ("sync-tracked", true)] {
+        let repository = Repository::new(test);
+        repository.merge(2, "feat: one");
+        repository.git(&["switch", "--quiet", "--create", "release"]);
+        repository.git(&["commit", "--quiet", "--allow-empty", "--message", "release"]);
+        repository.git(&["switch", "--quiet", "main"]);
+        repository.merge(3, "feat: two");
+        repository.git(&["switch", "--quiet", "release"]);
+        let sync = ["merge", "--quiet", "--message", "Sync before release"];
+        repository.git(&[&sync[..], &["main"]].concat());
+        repository.git(&["switch", "--quiet", "main"]);
+        repository.merge(4, "feat: not in the release branch");
+        if tracked {
+            // The local `main` is behind, and only the one that it tracks has everything.
+            repository.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+            repository.git(&["reset", "--quiet", "--hard", "main~2"]);
+            repository.git(&["config", "remote.origin.url", "/nowhere"]);
+            let fetch = "+refs/heads/*:refs/remotes/origin/*";
+            repository.git(&["config", "remote.origin.fetch", fetch]);
+            repository.git(&["branch", "--quiet", "--set-upstream-to", "origin/main"]);
+        }
+        repository.git(&["switch", "--quiet", "release"]);
+
+        let changelog = repository.draft();
+
+        assert!(
+            changelog.contains("TODAY\n\n### Added\n\n- two (#3)\n- one (#2)\n\n## 0.1.0"),
+            "{changelog}"
+        );
+    }
+}
+
+/// Neither its pull requests nor its version tags are those of this repository.
+#[test]
+fn a_merged_fork_adds_only_its_own_pull_request() {
+    let repository = Repository::new("fork-tag");
+    repository.git(&["tag", "v0.1.0"]);
+    repository.merge(2, "feat: one");
+    repository.git(&["switch", "--quiet", "--create", "fork"]);
+    let fork = "Merge pull request 'feat: in the fork' (#900) from topic into main";
+    repository.git(&["switch", "--quiet", "--create", "topic"]);
+    repository.git(&["commit", "--quiet", "--allow-empty", "--message", "topic"]);
+    repository.git(&["switch", "--quiet", "fork"]);
+    repository.git(&["merge", "--quiet", "--no-ff", "--message", fork, "topic"]);
+    repository.git(&["tag", "v9.0.0"]);
+    repository.git(&["switch", "--quiet", "main"]);
+    let message = "Merge remote-tracking branch 'fork/main'";
+    repository.git(&["merge", "--quiet", "--no-ff", "--message", message, "fork"]);
+
+    let changelog = repository.draft();
+
+    assert!(
+        changelog.contains(
+            "### Added\n\n- one (#2)\n\n### Other\n\nTODO: move each entry to a part above or \
+             delete it, then delete this part.\n\n- Merge remote-tracking branch 'fork/main'\n\n\
+             ## 0.1.0"
+        ),
+        "{changelog}"
     );
 }

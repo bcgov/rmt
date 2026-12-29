@@ -23,15 +23,20 @@ package_version() {
 	printf '%s\n' "$found"
 }
 
-# Prints each version heading of CHANGELOG.md as LINE:HEADING. A `##` line in a fenced code block is
-# an example, not a heading. A heading can be indented, or have a tab after `##`, so such lines are
-# found too. As in Markdown, four spaces make a line code, so it opens and closes no block.
+# Prints each version heading of CHANGELOG.md as LINE:HEADING.
 changelog_headings() {
 	[ -f CHANGELOG.md ] || return 0
 	comment=$(awk '/<!--/ { print FNR; exit }' CHANGELOG.md)
 	[ -z "$comment" ] ||
 		fail "CHANGELOG.md: line $comment has an HTML comment, which could hide a section. Remove it."
-	found=$(awk '
+	headings_of <CHANGELOG.md
+}
+
+# Prints each version heading of stdin as LINE:HEADING. A `##` line in a fenced code block is an
+# example, not a heading. A heading can be indented, or have a tab after `##`, so such lines are
+# found too. As in Markdown, four spaces make a line code, so it opens and closes no block.
+headings_of() {
+	awk '
 		{
 			text = $0
 			sub(/^ ? ? ?/, "", text)
@@ -41,17 +46,9 @@ changelog_headings() {
 			} else if (text ~ /^```+[^`]*$/ || text ~ /^~~~+/) {
 				match(text, /^(`+|~+)/)
 				fence = substr(text, 1, RLENGTH)
-				opened = FNR
 			} else if ($0 ~ /^ ? ? ?##([ \t]|$)/) {
-				headings = headings FNR ":" $0 "\n"
+				print FNR ":" $0
 			}
 		}
-		END { printf "%s", (fence == "" ? headings : "unclosed " opened) }
-	' CHANGELOG.md)
-	case $found in
-	"unclosed "*)
-		fail "CHANGELOG.md: the code block that starts at line ${found#unclosed } is not closed, which could hide a section. Close it."
-		;;
-	esac
-	printf '%s\n' "$found"
+	'
 }

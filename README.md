@@ -1048,7 +1048,7 @@ Only the latest version gets fixes. Every release is tagged on `main`, and there
 - there is no version section, or the newest heading does not have that form;
 - the newest version is not the one in `Cargo.toml`;
 - the newest section still has a `TODO`;
-- the changelog has an HTML comment (`<!--`), which could hide a section, or a code block that is not closed, for the same reason;
+- the changelog has an HTML comment (`<!--`), which could hide a section;
 - `Cargo.toml` has a multi-line string before the package's version, which the check cannot read reliably.
 
 Between releases, both files keep the last released version. The check is `scripts/check-changelog.sh`. Given a tag, as in `sh scripts/check-changelog.sh v0.1.0`, it also checks that the tag is exactly `vX.Y.Z` with that version.
@@ -1077,7 +1077,7 @@ A release starts with a pull request that raises the version. Anyone can prepare
 5. Run `make check`, which fails while a `TODO` is left. Commit `Cargo.toml`, `Cargo.lock`, `openapi.json` and `CHANGELOG.md`, and open the pull request.
 6. If the pull request is merged on a later day than the date in the heading, correct the date first.
 
-`make changelog` adds a section for the version in `Cargo.toml`, above the others. It lists the pull requests merged into `main` since the last version tag, or all of them if there is none. It reads them from the local Git history, so it needs no network or token:
+`make changelog` adds a section for the version in `Cargo.toml`, above the others. It lists the pull requests merged into `main` since the last version tag on `main`, or all of them if there is none. It reads them from the local Git history, so it needs no network or token, and sees only what you have fetched:
 
 | Title of the pull request | Part |
 |---|---|
