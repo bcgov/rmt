@@ -68,6 +68,10 @@ _Avoid_: Grace period, which platforms use for the whole time they allow for sto
 The longest a service waits for received requests to finish once it has stopped accepting new ones.
 _Avoid_: Grace period, request timeout
 
+**Breaking change**:
+A change that breaks something the README promises, so that whoever relies on it has to act.
+_Avoid_: Major change, which names a version number that `0.x` does not raise
+
 **Integration test**:
 A test of the service in the form in which it is deployed, or together with a real dependency.
 _Avoid_: End-to-end test, or using the term for a test that starts the compiled program on its own

@@ -269,7 +269,7 @@ A request whose caller says that it is [not sampled](#trace-context) has them to
 
 The names and the values of `message` are a contract, which dashboards and alerts can rely on: to rename a field or reword a message breaks them. [ADR 0008](docs/adr/0008-log-schema-from-opentelemetry-names.md) explains the names. A field that does not apply is absent, never `null`, and the order of the fields has no meaning.
 
-- **Raise the version in `Cargo.toml` for each release.** Otherwise `service_version` is the same before and after, and tells nothing.
+- **Raise the version in `Cargo.toml` for each [release](#releases).** Otherwise `service_version` is the same before and after, and tells nothing.
 - **No line says which environment it is from**, such as production or test. The platform or the collector knows it, and adds it, for example as `deployment.environment.name`.
 
 A line can have more fields, also top-level and in `snake_case`:
@@ -1010,6 +1010,64 @@ Use the `make` commands rather than `docker compose` directly, which would read 
 | Image scanning | It needs another tool, and a rule for which findings block a release. `make deny` still covers the crates. |
 | A Docker health check | Platforms call [`/livez` and `/readyz`](#health-checks) over HTTP, and the image has no shell or HTTP client to run a check with |
 
+## Releases
+
+RMT, and each service built from it, follows [Semantic Versioning](https://semver.org). The version is in `Cargo.toml`, and [`CHANGELOG.md`](CHANGELOG.md) says what changed in each one. [ADR 0009](docs/adr/0009-versions-and-changelog.md) explains these rules.
+
+### Breaking changes
+
+A [breaking change](GLOSSARY.md) breaks anything that this README promises:
+
+| Breaking | Not breaking |
+|---|---|
+| A change that breaks the HTTP API, environment variables, log fields or messages, metrics or exit codes | An addition, such as an optional variable, a log field or an endpoint |
+| A change that breaks `make` targets, the Rust items that this README documents, or defaults, such as a timeout | Updates of dependencies or of the Rust version, and internals that are not documented |
+
+A security fix that breaks a promise is still breaking. A service applies the same rule to what its own README promises.
+
+### Version numbers
+
+| Change | Number to raise at `0.x` | From `1.0.0` |
+|---|---|---|
+| Breaking | Middle, such as 0.1.3 to 0.2.0 | First |
+| A feature | Last, such as 0.1.3 to 0.1.4 | Middle |
+| A fix, or anything else | Last | Last |
+
+At `0.x`, a new middle number therefore always means that there are breaking changes to read, which is how Cargo treats such versions too. `1.0.0` is a decision of the maintainer, tied to no milestone.
+
+### Supported version
+
+Only the latest version gets fixes. Every release is tagged on `main`, and there are no release branches or prereleases.
+
+### Changelog
+
+`CHANGELOG.md` has one section for each version, newest first, headed `## X.Y.Z - YYYY-MM-DD`. A section has the parts **Breaking changes**, **Added** and **Fixed**, and leaves out empty ones. Each entry keeps the number of its pull request, except in the first section, which summarises the template. A breaking change says what to do.
+
+`make test` fails, and says what to change, if:
+
+- there is no version section, or the newest heading does not have that form;
+- the newest version is not the one in `Cargo.toml`;
+- the newest section still has a `TODO`;
+- the changelog has an HTML comment (`<!--`), which could hide a section;
+- `Cargo.toml` has a multi-line string before the package's version, which the check cannot read reliably.
+
+Between releases, both files keep the last released version. The check is `scripts/check-changelog.sh`. Given a tag, as in `sh scripts/check-changelog.sh v0.1.0`, it also checks that the tag is exactly `vX.Y.Z` with that version.
+
+### In a new service
+
+A service built from RMT starts its own history:
+
+1. Set the version in `Cargo.toml` to `0.1.0`, run `cargo check`, then `make openapi`.
+2. Replace `CHANGELOG.md` with your own. Its first section names the RMT version that the service started from:
+
+   ```markdown
+   # Changelog
+
+   ## 0.1.0 - 2027-01-15
+
+   Started from RMT 0.1.0.
+   ```
+
 ## Roadmap
 
 Implement each milestone independently while preserving existing functionality.
@@ -1156,7 +1214,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |
 | `make infra-up` / `make infra-down` | Start or stop local dependencies only: the [local collector](#local-collector) | Observability |
 
-Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration`, and builds the `arm64` image, on every pull request to `main`, and again on `main` after each merge. It skips a pull request or a merge that changes only Markdown files (`*.md`), which neither the build nor any test reads. `make deny` does not run for one either, so a new advisory is first seen on the next change to another file.
+Run `make check` before opening a pull request, and `make test-integration` too if Docker is available. Its dependency rules are in `deny.toml`. It needs network access to update the vulnerability database. Continuous integration runs it and `make test-integration`, and builds the `arm64` image, on every pull request to `main`, and again on `main` after each merge. It skips a pull request or a merge that changes only Markdown files (`*.md`) other than `CHANGELOG.md`, which a test reads. The others are read by neither the build nor any test. The workflow names those at the root one by one, so a change to a new one there is not skipped until it is added. `make deny` does not run for a skipped change either, so a new advisory is first seen on the next change to another file.
 
 ### Local workflow
 
