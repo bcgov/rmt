@@ -1075,7 +1075,9 @@ A release starts with a pull request that raises the version. Anyone can prepare
 
 4. Edit the new section of `CHANGELOG.md`, as described below.
 5. Run `make check`, which fails while a `TODO` is left. Commit `Cargo.toml`, `Cargo.lock`, `openapi.json` and `CHANGELOG.md`, and open the pull request.
-6. If the pull request is merged on a later day than the date in the heading, correct the date first.
+6. Just before the merge, check these again, because the tag will cover everything on `main` by then:
+   - No other pull request was merged since the draft. Otherwise merge `main` into the release branch, and add an entry by hand for each one, or the notes of no version will have it. Check that the version number still fits.
+   - The date in the heading is the day of the merge.
 
 `make changelog` adds a section for the version in `Cargo.toml`, above the others. It lists the pull requests merged into `main` since the last version tag on `main`, or all of them if there is none. It reads them from the local Git history, so it needs no network or token, and sees only what you have fetched:
 

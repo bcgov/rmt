@@ -494,10 +494,14 @@ fn a_code_block_that_is_not_closed_fails() {
     );
 }
 
-/// Whatever the merges are called, `main` is the branch of that name, or the one that it tracks.
+/// Whatever the merges are called, `main` is the branch of that name, or the remote one.
 #[test]
 fn a_release_branch_that_merged_main_lists_its_pull_requests() {
-    for (test, tracked) in [("sync-local", false), ("sync-tracked", true)] {
+    for (test, remote, tracked) in [
+        ("sync-local", None, false),
+        ("sync-tracked", Some("upstream"), true),
+        ("sync-untracked", Some("origin"), false),
+    ] {
         let repository = Repository::new(test);
         repository.merge(2, "feat: one");
         repository.git(&["switch", "--quiet", "--create", "release"]);
@@ -509,14 +513,17 @@ fn a_release_branch_that_merged_main_lists_its_pull_requests() {
         repository.git(&[&sync[..], &["main"]].concat());
         repository.git(&["switch", "--quiet", "main"]);
         repository.merge(4, "feat: not in the release branch");
-        if tracked {
-            // The local `main` is behind, and only the one that it tracks has everything.
-            repository.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+        if let Some(remote) = remote {
+            // The local `main` is behind, and only the remote one has everything.
+            repository.git(&["update-ref", &format!("refs/remotes/{remote}/main"), "main"]);
             repository.git(&["reset", "--quiet", "--hard", "main~2"]);
-            repository.git(&["config", "remote.origin.url", "/nowhere"]);
-            let fetch = "+refs/heads/*:refs/remotes/origin/*";
-            repository.git(&["config", "remote.origin.fetch", fetch]);
-            repository.git(&["branch", "--quiet", "--set-upstream-to", "origin/main"]);
+        }
+        if let (Some(remote), true) = (remote, tracked) {
+            repository.git(&["config", &format!("remote.{remote}.url"), "/nowhere"]);
+            let fetch = format!("+refs/heads/*:refs/remotes/{remote}/*");
+            repository.git(&["config", &format!("remote.{remote}.fetch"), &fetch]);
+            let upstream = format!("{remote}/main");
+            repository.git(&["branch", "--quiet", "--set-upstream-to", &upstream]);
         }
         repository.git(&["switch", "--quiet", "release"]);
 
@@ -524,9 +531,27 @@ fn a_release_branch_that_merged_main_lists_its_pull_requests() {
 
         assert!(
             changelog.contains("TODAY\n\n### Added\n\n- two (#3)\n- one (#2)\n\n## 0.1.0"),
-            "{changelog}"
+            "{test}: {changelog}"
         );
     }
+}
+
+/// Every release is tagged on `main`.
+#[test]
+fn a_version_tag_on_a_branch_is_not_the_last_release() {
+    let repository = Repository::new("branch-tag");
+    repository.git(&["tag", "v0.1.0"]);
+    repository.merge(2, "feat: one");
+    repository.git(&["switch", "--quiet", "--create", "release"]);
+    repository.git(&["commit", "--quiet", "--allow-empty", "--message", "release"]);
+    repository.git(&["tag", "v0.2.0"]);
+
+    let changelog = repository.draft();
+
+    assert!(
+        changelog.contains("TODAY\n\n### Added\n\n- one (#2)\n\n## 0.1.0"),
+        "{changelog}"
+    );
 }
 
 /// Neither its pull requests nor its version tags are those of this repository.
@@ -556,4 +581,27 @@ fn a_merged_fork_adds_only_its_own_pull_request() {
         ),
         "{changelog}"
     );
+}
+
+#[test]
+fn a_first_version_is_added_after_a_code_block_in_a_list() {
+    for (index, block) in [
+        "1. Text\n\n   ```\n   code\n    ```\n",
+        "- ```\n  code\n  ```\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repository = Repository::new(&format!("first-list-{index}"));
+        repository.merge(2, "feat: add a thing");
+        let before = format!("# Changelog\n\n{block}");
+        repository.write("CHANGELOG.md", &before);
+
+        assert_eq!(
+            repository.draft(),
+            format!("{before}\n## 0.2.0 - TODAY\n\n### Added\n\n- add a thing (#2)\n")
+        );
+        let output = repository.run("check-changelog.sh");
+        assert!(output.status.success(), "{output:?}");
+    }
 }

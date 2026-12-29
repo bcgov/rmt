@@ -346,17 +346,19 @@ fn a_fence_indented_by_four_spaces_is_not_one() {
     );
 }
 
-/// The script does not follow lists, in which four spaces can be the block's own indentation.
+/// It can close with more spaces than it opened, and open after the marker of an item.
 #[test]
-fn a_code_block_in_a_list_passes() {
+fn a_heading_after_a_code_block_in_a_list_ends_the_newest_section() {
     for (index, block) in [
         "1. Text\n\n   ```\n   code\n    ```\n",
         "- ```\n  code\n  ```\n",
+        "10. ~~~\n    code\n    ~~~\n",
     ]
     .into_iter()
     .enumerate()
     {
-        let changelog = format!("## 0.2.0 - 2026-02-01\n\n{block}");
+        let changelog =
+            format!("## 0.2.0 - 2026-02-01\n\n{block}\n## 0.1.0 - 2026-01-01\n\nTODO\n");
 
         assert_passes(&check(&format!("list-fence-{index}"), &changelog, &[]));
     }

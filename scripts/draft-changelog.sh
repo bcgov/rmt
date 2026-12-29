@@ -44,30 +44,36 @@ shallow=$(git rev-parse --is-shallow-repository)
 [ "$shallow" != true ] ||
 	fail "This clone has only part of the history. Run \`git fetch --unshallow --tags\` first."
 
-# The commits that were made on main, or on this branch since it left main: the first parents from
-# HEAD, from main and from the branch that main tracks, which can be newer. Those of a pull request
-# are not among them. They can have merges and tags of their own, even of a fork.
-main=$(git for-each-ref --format='%(refname) %(upstream)' refs/heads/main)
-tips=HEAD
-for ref in ${main:-refs/remotes/origin/main}; do
-	if git rev-parse --quiet --verify "$ref^{commit}" >/dev/null; then tips="$tips $ref"; fi
+# main, and the branch that it tracks or else origin/main, which can be newer. HEAD, if there is
+# neither.
+upstream=$(git for-each-ref --format='%(upstream)' refs/heads/main)
+main=
+for ref in refs/heads/main "${upstream:-refs/remotes/origin/main}"; do
+	if git rev-parse --quiet --verify "$ref^{commit}" >/dev/null; then main="$main $ref"; fi
 done
-# shellcheck disable=SC2086 # One argument for each.
-mainline=$(git rev-list --first-parent $tips --)
+: "${main:=HEAD}"
 
-# The highest version that is tagged on one of them, in the history of HEAD. An annotated tag has the
-# commit in its third field.
+# The commits that were made on main: its first parents. Those of a pull request are not among them.
+# They can have merges and tags of their own, even of a fork.
+# shellcheck disable=SC2086 # One argument for each.
+on_main=$(git rev-list --first-parent $main --)
+# With those of this branch since it left main.
+# shellcheck disable=SC2086
+mainline=$(git rev-list --first-parent HEAD $main --)
+
+# The highest version that is tagged on main, in the history of HEAD. An annotated tag has the commit
+# in its third field.
 tags=$(git for-each-ref --merged HEAD --sort=-version:refname \
 	--format='%(refname) %(objectname) %(*objectname)' 'refs/tags/v*')
-tag=$(printf '%s\n\n%s\n' "$mainline" "$tags" | awk '
-	!listed { if ($0 == "") listed = 1; else mainline[$0]; next }
-	!found && $1 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ && ((NF > 2 ? $3 : $2) in mainline) {
+tag=$(printf '%s\n\n%s\n' "$on_main" "$tags" | awk '
+	!listed { if ($0 == "") listed = 1; else on_main[$0]; next }
+	!found && $1 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ && ((NF > 2 ? $3 : $2) in on_main) {
 		found = 1
 		print substr($1, length("refs/tags/") + 1)
 	}
 ')
 
-# The first line of each merge commit among them since then, newest first. A merge of main itself,
+# The first line of each merge commit of the mainline since then, newest first. A merge of main itself,
 # such as into a release branch, is left out.
 merges=$(git log --merges --topo-order --no-show-signature --encoding=UTF-8 --format='%H %P%n%s' \
 	${tag:+"^refs/tags/$tag"} HEAD)

@@ -34,19 +34,30 @@ changelog_headings() {
 
 # Prints each version heading of stdin as LINE:HEADING. A `##` line in a fenced code block is an
 # example, not a heading. A heading can be indented, or have a tab after `##`, so such lines are
-# found too. As in Markdown, four spaces make a line code, so it opens and closes no block.
+# found too. As in Markdown, four spaces make a line code, so it opens no block. A block in a list
+# can open after the marker of its item, and close with up to three spaces more than the item has. The
+# item is not known here, so the spaces before the opening count instead.
 headings_of() {
 	awk '
 		{
-			text = $0
-			sub(/^ ? ? ?/, "", text)
+			match($0, /^ */)
+			indent = RLENGTH
+			text = substr($0, indent + 1)
 			if (fence != "") {
 				# Closed by at least as many of the same character, and nothing else.
-				if (index(text, fence) == 1 && text ~ /^(`+|~+)[ \t]*$/) fence = ""
-			} else if (text ~ /^```+[^`]*$/ || text ~ /^~~~+/) {
+				if (indent <= opened + 3 && index(text, fence) == 1 && text ~ /^(`+|~+)[ \t]*$/) fence = ""
+				next
+			}
+			if (indent > 3) next
+			if (match(text, /^([-*+]|[0-9]+[.)])  ? ? ?[`~]/)) {
+				indent += RLENGTH - 1
+				text = substr(text, RLENGTH)
+			}
+			if (text ~ /^```+[^`]*$/ || text ~ /^~~~+/) {
 				match(text, /^(`+|~+)/)
 				fence = substr(text, 1, RLENGTH)
-			} else if ($0 ~ /^ ? ? ?##([ \t]|$)/) {
+				opened = indent
+			} else if (text ~ /^##([ \t]|$)/) {
 				print FNR ":" $0
 			}
 		}
