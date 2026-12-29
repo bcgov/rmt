@@ -1,21 +1,29 @@
 name: ci
 
 # A change that only touches Markdown runs no job, because neither the build nor any test reads it.
-# Before the build or a test reads a Markdown file, change `paths-ignore` in both places so that no
-# pattern matches that file. Do not add a `!` pattern for it: Gitea would then ignore every other
-# file.
+# The exception is CHANGELOG.md, which a test reads. `paths-ignore` therefore names the Markdown
+# files at the root one by one, and `*/**.md` matches those in directories. A new file at the root
+# runs the jobs until it is added. Before the build or a test reads another Markdown file, change
+# `paths-ignore` in both places so that no pattern matches that file. A `!` pattern does not work
+# for this: with `"!CHANGELOG.md"` after `"**.md"`, Gitea would skip every change, of any file.
 on:
   pull_request:
     branches:
       - main
     paths-ignore:
-      - "**.md"
+      - "AGENTS.md"
+      - "GLOSSARY.md"
+      - "README.md"
+      - "*/**.md"
   # A merge can differ from what its pull request tested, if main has moved on since.
   push:
     branches:
       - main
     paths-ignore:
-      - "**.md"
+      - "AGENTS.md"
+      - "GLOSSARY.md"
+      - "README.md"
+      - "*/**.md"
 
 env:
   RUSTUP_VERSION: 1.29.4

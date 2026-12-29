@@ -12,7 +12,7 @@ For the commands a person types to plan and build a milestone, see [`docs/workfl
 4. **Verify**: run the checks the README lists for the current milestone, and keep their output.
 5. **Pull request**: reference the issue and paste the real verification output. Stop there: a person reviews and merges.
 
-Use Conventional Commits for commit messages and pull request titles.
+Use Conventional Commits for commit messages and pull request titles. A pull request with a [breaking change](README.md#breaking-changes) has `!` in its title, such as `feat!:`, and says in its description what to do.
 
 Never print or commit credentials. Name the variable or file that holds one instead of showing its value.
 
