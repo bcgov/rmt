@@ -1053,6 +1053,46 @@ Only the latest version gets fixes. Every release is tagged on `main`, and there
 
 Between releases, both files keep the last released version. The check is `scripts/check-changelog.sh`. Given a tag, as in `sh scripts/check-changelog.sh v0.1.0`, it also checks that the tag is exactly `vX.Y.Z` with that version.
 
+### Prepare a release
+
+A release starts with a pull request that raises the version. Anyone can prepare it, and a person reviews it:
+
+1. From an up-to-date `main`, with the version tags, create a branch:
+
+   ```sh
+   git switch main && git pull --tags
+   git switch -c chore/<issue>-release-X.Y.Z
+   ```
+
+2. Choose the [version](#version-numbers) from what was merged since the last one, and set it in `Cargo.toml`.
+3. Bring the other files up to date with it, in this order. `openapi.json` has the version too:
+
+   ```sh
+   cargo check
+   make openapi
+   make changelog
+   ```
+
+4. Edit the new section of `CHANGELOG.md`, as described below.
+5. Run `make check`, which fails while a `TODO` is left. Commit `Cargo.toml`, `Cargo.lock`, `openapi.json` and `CHANGELOG.md`, and open the pull request.
+6. Just before the merge, check these again, because the tag will cover everything on `main` by then:
+   - No other pull request was merged since the draft. Otherwise merge `main` into the release branch, and add an entry by hand for each one, or the notes of no version will have it. Check that the version number still fits.
+   - The date in the heading is the day of the merge.
+
+`make changelog` adds a section for the version in `Cargo.toml`, above the others. It lists the pull requests merged into `main` since the last version tag on `main`, or all of them if there is none. It reads them from the local Git history, so it needs no network or token, and sees only what you have fetched:
+
+| Title of the pull request | Part |
+|---|---|
+| Any type with `!`, such as `feat!:` or `fix(http)!:` | **Breaking changes**, with a `TODO`: say what a user has to do |
+| `feat` | **Added** |
+| `fix` | **Fixed** |
+| Anything else, also if it follows no convention | **Other**, with a `TODO`: move each entry to another part or delete it, then delete this part |
+
+- An entry in the first three parts is the title without its type and scope. Rewrite it for the people who use the service, who have not seen the pull request.
+- If the changelog already has the version, the command fails and changes nothing.
+- While it runs, it writes `CHANGELOG.md.new`. If that file exists already, the command fails and leaves it alone.
+- **Merge pull requests with a merge commit, and keep the first line that Gitea suggests for it.** The titles and numbers come from that line. A merge commit with another text is listed as it is under **Other**, but a squash or a rebase leaves the pull request out.
+
 ### In a new service
 
 A service built from RMT starts its own history:
@@ -1172,7 +1212,7 @@ Infrastructure capabilities such as Redis Streams, PostgreSQL, and S3-compatible
 ### Prerequisites
 
 - [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml` on first use.
-- A C compiler, which also links the program, and GNU Make.
+- Git, a C compiler, which also links the program, and GNU Make.
 - Docker with the Compose plugin, only for the [container image](#container-image), its tests and the [local collector](#local-collector).
 - [cargo-deny](https://embarkstudios.github.io/cargo-deny/), for `make check`:
 
@@ -1209,6 +1249,7 @@ The `Makefile` is the single entry point for developers and continuous integrati
 | `make deny` | Scan dependencies for vulnerabilities, licences, banned crates, and sources | Quality gates |
 | `make check` | Run `lint`, `test`, and `deny` | Quality gates |
 | `make openapi` | Rewrite [`openapi.json`](#the-committed-file) from the code | API description |
+| `make changelog` | Draft the [changelog](#prepare-a-release) of the version in `Cargo.toml` from merged pull requests | Releases |
 | `make docker-build` | Build the [container image](#container-image) for this machine, or for [another architecture](#architectures) with `PLATFORM=linux/arm64` | Deployment |
 | `make up` / `make down` | Start or stop the containerized service with [Docker Compose](#docker-compose) | Deployment |
 | `make test-integration` | Build the image and run the [integration tests](#integration-tests) against it | Deployment |

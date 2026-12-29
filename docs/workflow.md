@@ -14,7 +14,7 @@ For a small, clear issue, skip planning and start at [Build](#build-once-per-tic
 | A spec issue, but no tickets | 3. Tickets |
 | Open tickets and no open pull request | 4. Branch, for the first unblocked ticket |
 | An open pull request | 6. Review |
-| All tickets closed | Check that the spec issue is closed and the README roadmap is ticked, then start the next milestone |
+| All tickets closed | Check that the spec issue is closed and the README roadmap is ticked, then [release](#release-when-there-is-something-to-publish) or start the next milestone |
 
 ## Plan: once per milestone
 
@@ -59,6 +59,12 @@ codex review --base main
 
 Paste the findings into the ticket's session and have it fix the important ones.
 
-**7. Merge.** Check that a pull request with a [breaking change](../README.md#breaking-changes) has `!` in its title, because no tool can tell. Once continuous integration passes, merge the pull request in Gitea. A pull request that changes only Markdown files has no run to wait for, unless one of them is `CHANGELOG.md`, or a new file at the root. Then go back to step 4 for the next ticket.
+**7. Merge.** Always use a merge commit, because the [changelog draft](../README.md#prepare-a-release) reads it. Check that a pull request with a [breaking change](../README.md#breaking-changes) has `!` in its title, because no tool can tell. Once continuous integration passes, merge the pull request in Gitea. A pull request that changes only Markdown files has no run to wait for, unless one of them is `CHANGELOG.md`, or a new file at the root. Then go back to step 4 for the next ticket.
 
 The last ticket's pull request also ticks the milestone in the README roadmap and closes the spec issue.
+
+## Release: when there is something to publish
+
+A release fits between two tickets, or after the last one of a milestone: when `main` has changes that users should get, and no pull request is open that belongs with them. It is not a step of every milestone.
+
+Give it an issue and a branch like any other change, and follow [Prepare a release](../README.md#prepare-a-release). An agent can do this up to the pull request. When you review it, check that the version number fits the changes, that each breaking change says what to do, and that nothing else was merged since the draft.

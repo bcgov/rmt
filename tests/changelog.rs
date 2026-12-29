@@ -345,3 +345,21 @@ fn a_fence_indented_by_four_spaces_is_not_one() {
          for 0.2.0 at the top, or set the version in Cargo.toml to 0.3.0.",
     );
 }
+
+/// It can close with more spaces than it opened, and open after the marker of an item.
+#[test]
+fn a_heading_after_a_code_block_in_a_list_ends_the_newest_section() {
+    for (index, block) in [
+        "1. Text\n\n   ```\n   code\n    ```\n",
+        "- ```\n  code\n  ```\n",
+        "10. ~~~\n    code\n    ~~~\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let changelog =
+            format!("## 0.2.0 - 2026-02-01\n\n{block}\n## 0.1.0 - 2026-01-01\n\nTODO\n");
+
+        assert_passes(&check(&format!("list-fence-{index}"), &changelog, &[]));
+    }
+}

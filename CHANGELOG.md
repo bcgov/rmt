@@ -20,3 +20,4 @@ The first version of RMT, a template for microservices in Rust.
 - A container image for `amd64` and `arm64`, and a Docker Compose file to run it locally
 - `make` targets for formatting, linting, tests and dependency scanning, which continuous integration runs
 - A test that fails if the changelog and the package version disagree
+- `make changelog`, which drafts the notes of a version from the titles of merged pull requests
