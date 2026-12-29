@@ -18,7 +18,7 @@ shift 2
 
 settings=$(sed -n 's/^ *- \([A-Z][A-Z0-9_]*\)$/\1/p' compose.yaml | tr '\n' ' ')
 
-# Otherwise it could change the container's name, which README.md states.
+# Otherwise it could change the container's name, which docs/container-image.md states.
 export COMPOSE_COMPATIBILITY=false
 
 # The inner shell runs after FILE is loaded. Compose cannot do this itself: it would pass an unset

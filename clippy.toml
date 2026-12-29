@@ -1,5 +1,5 @@
 # Each of these adds an endpoint that the API description leaves out. Register it with
-# `OpenApiRouter::routes` instead: see "Describe a new endpoint" in README.md.
+# `OpenApiRouter::routes` instead: see "Describe a new endpoint" in docs/api-description.md.
 disallowed-methods = [
     { path = "utoipa_axum::router::OpenApiRouter::route", reason = "the API description leaves it out: use `routes`" },
     { path = "utoipa_axum::router::OpenApiRouter::route_service", reason = "the API description leaves it out: use `routes`" },
