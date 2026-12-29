@@ -358,3 +358,52 @@ fn a_draft_fails_the_check_while_it_has_a_todo() {
         assert_eq!(stderr.contains(message), todo, "{output:?}");
     }
 }
+
+/// Whoever merges can edit the message, and the pull request must not be lost.
+#[test]
+fn merges_with_another_message_are_listed_to_sort_out() {
+    let repository = Repository::new("edited-message");
+    repository.merge(2, "feat: one");
+    repository
+        .merge_with("Merge pull request 'feat: two' (#3) from feat/3-slug into main (hotfix)");
+    repository.merge_with("feat: three (#4)");
+
+    let changelog = repository.draft();
+
+    assert!(
+        changelog.contains(
+            "### Added\n\n- one (#2)\n\n### Other\n\nTODO: move each entry to a part above or \
+             delete it, then delete this part.\n\n\
+             - feat: three (#4)\n\
+             - Merge pull request 'feat: two' (#3) from feat/3-slug into main (hotfix)\n\n## 0.1.0"
+        ),
+        "{changelog}"
+    );
+}
+
+#[test]
+fn any_type_and_scope_with_an_exclamation_mark_is_breaking() {
+    let repository = Repository::new("breaking");
+    repository.merge(2, "build-deps!: one");
+    repository.merge(3, "ci2(a(b))!: two");
+    repository.merge(4, "Feat(a, b/c)!: three");
+
+    let changelog = repository.draft();
+
+    assert!(
+        changelog.contains(
+            "### Breaking changes\n\n- three (#4). TODO: say what to do.\n- two (#3). TODO: say \
+             what to do.\n- one (#2). TODO: say what to do.\n\n## 0.1.0"
+        ),
+        "{changelog}"
+    );
+}
+
+#[test]
+fn titles_are_utf_8_whatever_git_is_set_to_print() {
+    let repository = Repository::new("encoding");
+    repository.merge(2, "feat: naïve");
+    repository.git(&["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+
+    assert!(repository.draft().contains("- naïve (#2)\n"));
+}

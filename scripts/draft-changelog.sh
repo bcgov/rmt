@@ -39,11 +39,21 @@ shallow=$(git rev-parse --is-shallow-repository)
 tag=$(git for-each-ref --merged HEAD --sort=-version:refname --format='%(refname)' 'refs/tags/v*' |
 	sed 's|^refs/tags/||' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sed -n 1p)
 
-# The first lines of the merge commits, which Gitea writes. Each becomes NUMBER TITLE. The title can
-# have quotes, so it ends at the last one that a number follows.
-subjects=$(git log --merges --topo-order --no-show-signature --format=%s ${tag:+"^refs/tags/$tag"} HEAD)
-pulls=$(printf '%s\n' "$subjects" |
-	sed -n "s/^Merge pull request '\(.*\)' (#\([0-9][0-9]*\)) from [^ ]* into main\$/\2 \1/p")
+# The first lines of the merge commits. Those that Gitea writes become `NUMBER TITLE`. The title can
+# have quotes, so it ends at the last one that a number follows. Merges of branches, and of pull
+# requests into another branch than main, are left out. Any other line could be a pull request whose
+# merge message was edited, so it becomes `- LINE`.
+subjects=$(git log --merges --topo-order --no-show-signature --encoding=UTF-8 --format=%s \
+	${tag:+"^refs/tags/$tag"} HEAD)
+pulls=$(printf '%s\n' "$subjects" | sed -n "
+	/^\$/d
+	s/^Merge pull request '\(.*\)' (#\([0-9][0-9]*\)) from [^ ]* into main\$/\2 \1/p
+	t
+	/^Merge pull request '.*' (#[0-9]*) from [^ ]* into [^ ]*\$/d
+	/^Merge branch /d
+	/^Merge remote-tracking branch /d
+	s/^/- /p
+")
 [ -n "$pulls" ] ||
 	fail "No merge commit of a pull request into main was found${tag:+ since $tag}. Merge pull requests with a merge commit, or write the section by hand."
 
@@ -51,11 +61,12 @@ section=$(
 	printf '## %s - %s\n' "$version" "$(date +%Y-%m-%d)"
 	printf '%s\n' "$pulls" | awk '
 		{
+			if ($1 == "-") { other = other $0 "\n"; next }
 			number = $1
 			title = substr($0, length(number) + 2)
 			text = title
 			type = ""
-			if (match(title, /^[A-Za-z]+(\([^()]*\))?!?:[ \t]*/)) {
+			if (match(title, /^[A-Za-z0-9_-]+(\([^:]*\))?!?:[ \t]*/)) {
 				type = tolower(substr(title, 1, RLENGTH))
 				text = substr(title, RLENGTH + 1)
 			}

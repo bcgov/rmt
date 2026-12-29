@@ -1088,7 +1088,7 @@ A release starts with a pull request that raises the version. Anyone can prepare
 
 - An entry in the first three parts is the title without its type and scope. Rewrite it for the people who use the service, who have not seen the pull request.
 - If the changelog already has the version, the command fails and changes nothing.
-- **Merge pull requests with a merge commit, and keep the first line that Gitea suggests for it.** The titles and numbers come from that line, so a squash, a rebase or another text leaves the pull request out.
+- **Merge pull requests with a merge commit, and keep the first line that Gitea suggests for it.** The titles and numbers come from that line. A merge commit with another text is listed as it is under **Other**, but a squash or a rebase leaves the pull request out.
 
 ### In a new service
 
