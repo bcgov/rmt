@@ -1104,7 +1104,7 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-The tag starts `.gitea/workflows/release.yaml`. Any failure stops it, and then there is no release:
+The tag starts `.gitea/workflows/release.yaml`. It stops at the first step that fails, and creates the release only as the last one:
 
 1. **Check the tag**, in seconds. It is exactly `vX.Y.Z`, agrees with `Cargo.toml` and the changelog, is on a commit of `main`, and has no release yet. A commit of a merged pull request does not count: only those that `main` itself was at do.
 2. **Run the checks of a pull request** on the tagged commit: `make check`, the integration tests and the `arm64` build.
@@ -1117,6 +1117,7 @@ The logic is in `scripts/check-release.sh` and `scripts/create-release.sh`, whic
 | What happened | What to do |
 |---|---|
 | The run failed for a temporary reason, such as a download, and there is no release | Run it again in Gitea |
+| The last step failed without an answer from Gitea | Look in Gitea: the release may exist. If it does, nothing is left to do. Otherwise run it again. |
 | The tag is wrong or a check fails, and there is no release | Delete the tag with `git push --delete origin vX.Y.Z` and `git tag --delete vX.Y.Z`. Fix the cause, then tag again. |
 | The version has a release, but something in it is wrong | Release the fix as a new version |
 | Only the notes of a release are wrong | Correct them in both Gitea and the changelog |

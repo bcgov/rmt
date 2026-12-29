@@ -32,6 +32,16 @@ changelog_headings() {
 	headings_of <CHANGELOG.md
 }
 
+# Prints each line of the newest section of CHANGELOG.md, with its heading, as LINE:TEXT. The newest
+# heading is the first, and its section ends at the second.
+newest_section() {
+	sections=$(changelog_headings)
+	printf '%s\n' "$sections" | awk '
+		NR == FNR { if (FNR <= 2) line[FNR] = $0 + 0; next }
+		line[1] && FNR >= line[1] && (!line[2] || FNR < line[2]) { print FNR ":" $0 }
+	' - CHANGELOG.md
+}
+
 # Prints each version heading of stdin as LINE:HEADING. A `##` line in a fenced code block is an
 # example, not a heading. A heading can be indented, or have a tab after `##`, so such lines are
 # found too. As in Markdown, four spaces make a line code, so it opens no block. A block in a list

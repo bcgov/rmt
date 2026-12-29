@@ -18,16 +18,11 @@ tag=$1
 
 sh "$scripts/check-release.sh" "$tag"
 
-# Without the empty lines at the end.
-headings=$(changelog_headings)
-notes=$(printf '%s\n' "$headings" | awk '
-	NR == FNR { if (FNR <= 2) line[FNR] = $0 + 0; next }
-	FNR >= line[1] && (!line[2] || FNR < line[2])
-' - CHANGELOG.md)
-
-# As the inside of a JSON string. In the replacements, awk reads `\\\\&` as a backslash and what was
-# found.
-notes=$(printf '%s\n' "$notes" | awk '
+# As the inside of a JSON string, without the empty lines at the end. JSON does not allow control
+# characters, so any that Markdown has no use for are left out. In the replacements, awk reads `\\\\&`
+# as a backslash and what was found.
+notes=$(newest_section | sed 's/^[0-9]*://')
+notes=$(printf '%s\n' "$notes" | tr -d '\001-\010\013\014\016-\037' | awk '
 	{
 		gsub(/[\\"]/, "\\\\&")
 		gsub(/\t/, "\\t")
@@ -48,7 +43,7 @@ status=$(gitea POST releases "$work/response" "$work/request") ||
 	fail "The request to create the release $tag failed. Check in Gitea whether it exists before you try again."
 case $status in
 	201) echo "Created the release $tag." ;;
-	409) already_released "$tag" ;;
+	409) fail_already_released "$tag" ;;
 	*) fail "The release $tag was not created. Gitea answered with status $status:
 $(cat "$work/response")" ;;
 esac

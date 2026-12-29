@@ -362,6 +362,19 @@ async fn notes_are_sent_as_they_are() {
     assert_eq!(release["body"], section);
 }
 
+/// JSON does not allow them as they are, and nobody can see them in the changelog.
+#[tokio::test]
+async fn control_characters_are_left_out_of_the_notes() {
+    let section = "## 0.2.0 - 2026-02-01\n\n- A \u{1b}[1mpasted\u{1b}[0m title\u{8} (#2)";
+
+    let release = create("control", section).await;
+
+    assert_eq!(
+        release["body"],
+        "## 0.2.0 - 2026-02-01\n\n- A [1mpasted[0m title (#2)"
+    );
+}
+
 #[tokio::test]
 async fn nothing_is_created_for_a_tag_that_cannot_be_released() {
     let checkout = Checkout::new("not-created");

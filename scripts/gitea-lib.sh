@@ -21,6 +21,6 @@ gitea() {
 			"$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$2"
 }
 
-already_released() {
+fail_already_released() {
 	fail "$1 already has a release, which was not changed. A published version is never reused: release the fix as a new version."
 }

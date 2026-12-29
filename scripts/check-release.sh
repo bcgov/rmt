@@ -44,7 +44,7 @@ status=$(gitea GET "releases/tags/$tag" "$response") ||
 	fail "Cannot tell whether $tag has a release, because the request to Gitea failed."
 case $status in
 	404) ;;
-	200) already_released "$tag" ;;
+	200) fail_already_released "$tag" ;;
 	*) fail "Cannot tell whether $tag has a release. Gitea answered with status $status:
 $(cat "$response")" ;;
 esac
