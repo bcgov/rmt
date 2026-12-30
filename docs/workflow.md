@@ -8,7 +8,7 @@ For a small, clear issue, skip planning and start at [Build](#build-once-per-tic
 
 ## Where am I?
 
-| What you see in Gitea | Next step |
+| What you see on GitHub | Next step |
 |---|---|
 | No spec issue for the milestone | 1. Grill |
 | A spec issue, but no tickets | 3. Tickets |
@@ -59,7 +59,7 @@ codex review --base main
 
 Paste the findings into the ticket's session and have it fix the important ones.
 
-**7. Merge.** Always use a merge commit, because the [changelog draft](releases.md#prepare-a-release) reads it. Check that a pull request with a [breaking change](releases.md#breaking-changes) has `!` in its title, because no tool can tell. Once continuous integration passes, merge the pull request in Gitea. A pull request that changes only Markdown files has no run to wait for, unless one of them is `CHANGELOG.md`, or a new file at the root. Then go back to step 4 for the next ticket.
+**7. Merge.** Always use a merge commit, because the [changelog draft](releases.md#prepare-a-release) reads it. Check that a pull request with a [breaking change](releases.md#breaking-changes) has `!` in its title, because no tool can tell. Once continuous integration passes, merge the pull request on GitHub, and keep the message that it suggests. A pull request that changes only Markdown files has no run to wait for, unless one of them is `CHANGELOG.md`, or a new file at the root. Then go back to step 4 for the next ticket.
 
 The last ticket's pull request also ticks the milestone in the [roadmap](roadmap.md) and closes the spec issue.
 

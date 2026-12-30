@@ -6,7 +6,7 @@ Read [README.md](README.md) before planning or implementing: it holds the design
 
 For the commands a person types to plan and build a milestone, see [`docs/workflow.md`](docs/workflow.md).
 
-1. **Issue**: start from a Gitea issue that describes the work.
+1. **Issue**: start from a GitHub issue that describes the work.
 2. **Branch**: from an up-to-date `main`, create `<type>/<issue>-<slug>`, such as `feat/7-http-service`. Do this before running `/implement`, which commits to the current branch. Never commit to `main`.
 3. **Failing test first**: see it fail for the expected reason, then write the code that passes it.
 4. **Verify**: run `make check`, and the [other checks](docs/development.md#checks) that apply, and keep their output.
@@ -22,7 +22,7 @@ Never print or commit credentials. Name the variable or file that holds one inst
 
 ### Issue tracker
 
-Issues live in Gitea (`alvesfc/rmt`), through the `gt` CLI. See [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) before any issue or pull request operation.
+Issues live on GitHub (`bcgov/rmt`), through the `gh` CLI. See [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) before any issue or pull request operation.
 
 ### Triage labels
 

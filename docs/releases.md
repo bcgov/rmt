@@ -79,7 +79,7 @@ A release starts with a pull request that raises the version. Anyone can prepare
 - An entry in the first three parts is the title without its type and scope. Rewrite it for the people who use the service, who have not seen the pull request.
 - If the changelog already has the version, the command fails and changes nothing.
 - While it runs, it writes `CHANGELOG.md.new`. If that file exists already, the command fails and leaves it alone.
-- **Merge pull requests with a merge commit, and keep the first line that Gitea suggests for it.** The titles and numbers come from that line. A merge commit with another text is listed as it is under **Other**, but a squash or a rebase leaves the pull request out.
+- **Merge pull requests with a merge commit, and keep the message that GitHub suggests for it.** The number comes from its first line, and the title from the next one. A merge commit with another text is listed as it is under **Other**, but a squash or a rebase leaves the pull request out.
 
 ## Release a version
 
@@ -93,35 +93,34 @@ git tag vX.Y.Z MERGE_COMMIT && git push origin vX.Y.Z
 
 Keep the `&&`: if the tag already exists on your machine, perhaps on another commit, the first command fails and nothing is pushed.
 
-The tag starts `.gitea/workflows/release.yaml`. It stops at the first step that fails, and creates the release only as the last one:
+The tag starts `.github/workflows/release.yaml`. It stops at the first step that fails, and creates the release only as the last one:
 
 1. **Check the tag**, in seconds. It is exactly `vX.Y.Z`, agrees with `Cargo.toml` and the changelog, is on a commit of `main`, and has no release yet. A commit of a merged pull request does not count: only those that `main` itself was at do.
 2. **Run the checks of a pull request** on the tagged commit: `make check`, the integration tests and the `arm64` build.
-3. **Create the Gitea release.** Its title is the tag, and its notes are that version's section of the changelog, with its heading. No files are attached.
+3. **Create the GitHub release.** Its title is the tag, and its notes are that version's section of the changelog, with its heading. No files are attached.
 
-The logic is in `scripts/check-release.sh` and `scripts/create-release.sh`, which `make test` tests. The workflow uses the job's own token, which can read the code and write releases, and nothing else. If Gitea answers with status 403 when the release is created, the maximum permissions for job tokens are too low. They are in the Actions settings of the repository or its owner, and must allow writing releases.
+The logic is in `scripts/check-release.sh` and `scripts/create-release.sh`, which `make test` tests. The workflow uses the job's own token. Only the job that creates the release may write, and it can write the code too: GitHub has no permission for only releases.
 
 ### When something goes wrong
 
 | What happened | What to do |
 |---|---|
-| The run failed for a temporary reason, such as a download, and there is no release | Run it again in Gitea |
-| The last step failed without an answer from Gitea | Look in Gitea: the release may exist. If it does, nothing is left to do. Otherwise run it again. |
+| The run failed for a temporary reason, such as a download, and there is no release | Run it again on GitHub |
+| The last step failed without an answer from GitHub | Look on GitHub: the release may exist. If it does, nothing is left to do. Otherwise run it again. |
 | The tag is wrong or a check fails, and there is no release | Cancel the run if it is still going, because it could create the release just after you delete the tag. Delete the tag with `git push --delete origin vX.Y.Z` and `git tag --delete vX.Y.Z`. Fix the cause, then tag again. |
 | The version has a release, but something in it is wrong | Release the fix as a new version |
-| Only the notes of a release are wrong | Correct them in both Gitea and the changelog |
+| Only the notes of a release are wrong | Correct them both on GitHub and in the changelog |
 
 **A published version is never moved, reused or overwritten**, because people may already use it. The workflow never changes an existing release either.
 
 ## Repository settings
 
-Git does not keep these, so an administrator sets them in Gitea once for each repository:
+Git does not keep these, so an administrator sets them on GitHub once for each repository:
 
 | Setting | Value | Why |
 |---|---|---|
-| Merge styles of pull requests | Only "Create merge commit" | The [changelog draft](#prepare-a-release) misses a squash or a rebase |
-| Protected tags | `v*`, which only the maintainer may push | A version tag starts a release |
-| Maximum token permissions for Actions, only if they are customised here or for the owner | Releases: Write | Otherwise, creating the release fails with status 403 |
+| Pull requests | Only "Allow merge commits", with "Default message" as the commit message | The [changelog draft](#prepare-a-release) reads that message, and misses a squash or a rebase |
+| Tag ruleset | For `v*`: restrict creations, updates and deletions, with a bypass for only the maintainer | A version tag starts a release |
 
 ## In a new service
 
@@ -138,4 +137,4 @@ A service built from RMT starts its own history:
    Started from RMT 0.1.0.
    ```
 
-3. Change the [repository settings](#repository-settings) in Gitea. A new repository allows every merge style and protects no tag.
+3. Change the [repository settings](#repository-settings) on GitHub. A new repository allows every merge style and protects no tag.

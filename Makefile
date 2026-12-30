@@ -1,6 +1,6 @@
 # Keep compatible with GNU Make 3.81, the version included with macOS.
 
-# Keep in step with .gitea/workflows/ci.yaml and README.md.
+# Keep in step with .github/workflows/ci.yaml and README.md.
 CARGO_DENY_VERSION := 0.22.3
 
 # The image is named after the package, so renaming the template renames it too. Docker allows

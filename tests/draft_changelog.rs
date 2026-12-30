@@ -61,11 +61,19 @@ impl Repository {
         assert!(output.status.success(), "{arguments:?}: {output:?}");
     }
 
-    /// Merges a branch with one commit, with the message that Gitea writes.
+    /// Merges a branch with one commit, with the message that Gitea wrote, before the move to
+    /// GitHub.
     fn merge(&self, number: u32, title: &str) {
         self.merge_with(&format!(
             "Merge pull request '{title}' (#{number}) from feat/{number}-slug into main\n\n\
              Reviewed-on: https://gitea.example.invalid/owner/sample/pulls/{number}"
+        ));
+    }
+
+    /// Merges a branch with one commit, with the message that GitHub writes.
+    fn merge_on_github(&self, number: u32, title: &str) {
+        self.merge_with(&format!(
+            "Merge pull request #{number} from owner/feat/{number}-slug\n\n{title}"
         ));
     }
 
@@ -357,6 +365,32 @@ fn a_draft_fails_the_check_while_it_has_a_todo() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.contains(message), todo, "{output:?}");
     }
+}
+
+#[test]
+fn merges_of_github_and_gitea_are_both_listed() {
+    let repository = Repository::new("github");
+    repository.merge(2, "feat: from Gitea");
+    repository.merge_on_github(3, "feat(http)!: from GitHub");
+    let long = "word ".repeat(40) + "end";
+    repository.merge_on_github(4, &format!("fix: {long}"));
+    repository.merge_on_github(5, r#"feat: don't say "no" (#1) from b into main"#);
+    // With a description, or edited so that nothing says the title.
+    repository.merge_on_github(6, "fix: described\n\nfeat: not a title\n\nMore.");
+    repository.merge_with("Merge pull request #7 from owner/untitled");
+
+    let changelog = repository.draft();
+
+    assert!(
+        changelog.contains(&format!(
+            "### Breaking changes\n\n- from GitHub (#3). TODO: say what to do.\n\n\
+             ### Added\n\n- don't say \"no\" (#1) from b into main (#5)\n- from Gitea (#2)\n\n\
+             ### Fixed\n\n- described (#6)\n- {long} (#4)\n\n\
+             ### Other\n\nTODO: move each entry to a part above or delete it, then delete this \
+             part.\n\n- Merge pull request #7 from owner/untitled\n\n## 0.1.0"
+        )),
+        "{changelog}"
+    );
 }
 
 /// Whoever merges can edit the message, and the pull request must not be lost.

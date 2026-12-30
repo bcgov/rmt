@@ -1,6 +1,6 @@
 name: release
 
-# Creates the Gitea release of a version tag, after checking the tagged commit like a pull request.
+# Creates the GitHub release of a version tag, after checking the tagged commit like a pull request.
 # The pattern also matches tags that are no version, such as v1 or v1/x, so that they are rejected
 # instead of ignored.
 on:
@@ -8,7 +8,8 @@ on:
     tags:
       - "v**"
 
-# For the job's own token. Only the job that creates the release may write, and only releases.
+# For the job's own token. Only the job that creates the release may write. GitHub has no
+# permission for only releases.
 permissions:
   contents: read
 
@@ -36,14 +37,13 @@ jobs:
 
   checks:
     needs: tag
-    uses: ./.gitea/workflows/ci.yaml
+    uses: ./.github/workflows/ci.yaml
 
   release:
     needs: checks
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      releases: write
+      contents: write
     steps:
       - name: Install system packages
         run: |

@@ -22,7 +22,7 @@ How to change RMT. AI agents also follow [`AGENTS.md`](../AGENTS.md). For planni
    - Put explanations in the guide of the topic, and keep the README short.
    - Use the terms of the [glossary](../GLOSSARY.md).
    - Record a decision that is hard to reverse, or that would surprise a reader, as a new file in [`docs/adr`](adr).
-4. Leave `CHANGELOG.md` and the version alone. They change in a [release pull request](releases.md#prepare-a-release). The only other reason to edit the changelog is to [correct the notes](releases.md#when-something-goes-wrong) of a published version, in Gitea too.
+4. Leave `CHANGELOG.md` and the version alone. They change in a [release pull request](releases.md#prepare-a-release). The only other reason to edit the changelog is to [correct the notes](releases.md#when-something-goes-wrong) of a published version, on GitHub too.
 5. Run `make check`, and the [other checks](development.md#checks) that apply.
 
 Never commit passwords, tokens or other secrets. Name the variable or file that holds one instead.

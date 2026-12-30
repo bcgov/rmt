@@ -15,7 +15,7 @@ It complements the Go Microservice Template (GMT) and Python Microservice Templa
 - An [HTTP client](docs/http-client.md) with time limits and bounded retries
 - An [API description](docs/api-description.md) in OpenAPI, generated from the code
 - A [container image](docs/container-image.md) for `amd64` and `arm64`
-- A [release process](docs/releases.md) with versions, a changelog and Gitea releases
+- A [release process](docs/releases.md) with versions, a changelog and GitHub releases
 
 Next are PostgreSQL, Redis Streams and S3-compatible storage: see the [roadmap](docs/roadmap.md).
 

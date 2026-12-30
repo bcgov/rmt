@@ -74,22 +74,37 @@ tag=$(printf '%s\n\n%s\n' "$on_main" "$tags" | awk '
 ')
 
 # The first line of each merge commit of the mainline since then, newest first. A merge of main itself,
-# such as into a release branch, is left out.
-merges=$(git log --merges --topo-order --no-show-signature --encoding=UTF-8 --format='%H %P%n%s' \
+# such as into a release branch, is left out. GitHub writes `Merge pull request #NUMBER from BRANCH`,
+# and the title as the next line of text. Such a merge is printed as Gitea wrote it, which has both in
+# one line, because older commits are from there. %w puts a space before each line of the rest.
+merges=$(git log --merges --topo-order --no-show-signature --encoding=UTF-8 \
+	--format='%H %P%n%s%n%w(0,1,1)%b%w(0,0,0)' \
 	${tag:+"^refs/tags/$tag"} HEAD)
 subjects=$(printf '%s\n\n%s\n' "$mainline" "$merges" | awk '
 	!listed { if ($0 == "") listed = 1; else mainline[$0]; next }
-	!hashes { hashes = $0; next }
+	in_subject { subject = $0; in_subject = 0; next }
+	/^ / { if (title == "") { title = $0; sub(/^ +/, "", title) } next }
+	$0 == "" { next }
 	{
-		count = split(hashes, hash, " ")
-		hashes = ""
+		print_subject()
+		count = split($0, hash, " ")
 		wanted = (hash[1] in mainline)
 		for (i = 3; i <= count; i++) if (hash[i] in mainline) wanted = 0
-		if (wanted) print
+		title = ""
+		in_subject = 1
+	}
+	END { print_subject() }
+	function print_subject(word) {
+		if (!wanted) return
+		if (title != "" && subject ~ /^Merge pull request #[0-9]+ from [^ ]+$/) {
+			split(subject, word, " ")
+			subject = "Merge pull request \047" title "\047 (" word[4] ") from " word[6] " into main"
+		}
+		print subject
 	}
 ')
 
-# A line that Gitea writes becomes `NUMBER TITLE`. The title can have quotes, so it ends at the last
+# A line in the form of Gitea becomes `NUMBER TITLE`. The title can have quotes, so it ends at the last
 # one that a number follows. A pull request into another branch than main is left out. Any other line
 # could be a pull request whose merge message was edited, so it becomes `- LINE`.
 pulls=$(printf '%s\n' "$subjects" | sed -n "

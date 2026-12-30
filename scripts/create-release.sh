@@ -1,9 +1,9 @@
 #!/bin/sh
 # Usage: create-release.sh TAG
 #
-# Run in a checkout of TAG, with the whole history of main. Creates the Gitea release of TAG, with the
+# Run in a checkout of TAG, with the whole history of main. Creates the GitHub release of TAG, with the
 # newest section of CHANGELOG.md as its notes, if check-release.sh finds that it can be released. It
-# never changes an existing release. scripts/gitea-lib.sh names the variables that this needs.
+# never changes an existing release. scripts/github-lib.sh names the variables that this needs.
 
 set -eu
 
@@ -12,7 +12,7 @@ export LC_ALL=C
 
 scripts=$(dirname "$0")
 . "$scripts/changelog-lib.sh"
-. "$scripts/gitea-lib.sh"
+. "$scripts/github-lib.sh"
 
 tag=$1
 
@@ -35,15 +35,18 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# If the tag is deleted just before the request, Gitea creates it again. target_commitish makes sure
+# If the tag is deleted just before the request, GitHub creates it again. target_commitish makes sure
 # that it is on the commit that was checked.
 printf '{"tag_name":"%s","target_commitish":"%s","name":"%s","body":"%s"}' \
 	"$tag" "$(git rev-parse HEAD)" "$tag" "$notes" >"$work/request"
-status=$(gitea POST releases "$work/response" "$work/request") ||
-	fail "The request to create the release $tag failed. Check in Gitea whether it exists before you try again."
+status=$(github POST releases "$work/response" "$work/request") ||
+	fail "The request to create the release $tag failed. Check on GitHub whether it exists before you try again."
+# GitHub also answers with 422 to a request that it finds invalid for another reason.
+if [ "$status" = 422 ] && grep '"already_exists"' "$work/response" >/dev/null; then
+	fail_already_released "$tag"
+fi
 case $status in
 	201) echo "Created the release $tag." ;;
-	409) fail_already_released "$tag" ;;
-	*) fail "The release $tag was not created. Gitea answered with status $status:
+	*) fail "The release $tag was not created. GitHub answered with status $status:
 $(cat "$work/response")" ;;
 esac

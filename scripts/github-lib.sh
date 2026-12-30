@@ -1,16 +1,16 @@
-# Functions for the scripts that call Gitea's API. Source this file after changelog-lib.sh: it does
-# nothing on its own. `gitea` needs these variables, which Gitea sets in a job, except for the token:
+# Functions for the scripts that call GitHub's API. Source this file after changelog-lib.sh: it does
+# nothing on its own. `github` needs these variables, which GitHub sets in a job, except for the token:
 #
-#   GITHUB_API_URL      such as https://gitea.example.com/api/v1
+#   GITHUB_API_URL      such as https://api.github.com
 #   GITHUB_REPOSITORY   such as owner/name
 #   GITHUB_TOKEN
 # shellcheck shell=sh
 
-# Usage: gitea METHOD PATH RESPONSE [BODY]
+# Usage: github METHOD PATH RESPONSE [BODY]
 #
 # Calls PATH of the repository, with the JSON in the file BODY if there is one. Writes the response to
 # the file RESPONSE, and prints its status.
-gitea() {
+github() {
 	: "${GITHUB_API_URL:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_TOKEN:?}"
 	# The token goes through stdin, because any user of the machine can see a command's arguments.
 	# --disable, which must come first, ignores the user's own settings for curl.

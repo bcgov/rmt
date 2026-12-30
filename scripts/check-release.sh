@@ -3,13 +3,13 @@
 #
 # Run in a checkout of TAG, with the whole history of main. Fails unless TAG can be released: it
 # agrees with Cargo.toml and CHANGELOG.md, is on a commit of main, is still where it was, and has no
-# release yet. scripts/gitea-lib.sh names the variables that this needs.
+# release yet. scripts/github-lib.sh names the variables that this needs.
 
 set -eu
 
 scripts=$(dirname "$0")
 . "$scripts/changelog-lib.sh"
-. "$scripts/gitea-lib.sh"
+. "$scripts/github-lib.sh"
 
 tag=$1
 
@@ -30,12 +30,12 @@ printf '%s\n' "$on_main" | grep -x "$commit" >/dev/null ||
 response=$(mktemp)
 trap 'rm -f "$response"' EXIT
 trap 'exit 1' HUP INT TERM
-status=$(gitea GET "releases/tags/$tag" "$response") ||
-	fail "Cannot tell whether $tag has a release, because the request to Gitea failed."
+status=$(github GET "releases/tags/$tag" "$response") ||
+	fail "Cannot tell whether $tag has a release, because the request to GitHub failed."
 case $status in
 	404) ;;
 	200) fail_already_released "$tag" ;;
-	*) fail "Cannot tell whether $tag has a release. Gitea answered with status $status:
+	*) fail "Cannot tell whether $tag has a release. GitHub answered with status $status:
 $(cat "$response")" ;;
 esac
 

@@ -1,5 +1,5 @@
 //! `scripts/check-release.sh` and `scripts/create-release.sh`, which the release workflow runs for a
-//! version tag. They run in a temporary clone of a temporary repository, against a fake Gitea.
+//! version tag. They run in a temporary clone of a temporary repository, against a fake GitHub.
 
 use std::{
     fs,
@@ -104,7 +104,7 @@ impl Checkout {
         self.git(&["push", "--quiet", "origin", tag]);
     }
 
-    fn run(&self, script: &str, tag: &str, gitea: &MockServer) -> Output {
+    fn run(&self, script: &str, tag: &str, github: &MockServer) -> Output {
         let output = self
             .command("sh")
             .arg(
@@ -113,7 +113,7 @@ impl Checkout {
                     .join(script),
             )
             .arg(tag)
-            .env("GITHUB_API_URL", format!("{}/api/v1", gitea.uri()))
+            .env("GITHUB_API_URL", github.uri())
             .env("GITHUB_REPOSITORY", "owner/sample")
             .env("GITHUB_TOKEN", TOKEN)
             .output()
@@ -123,16 +123,16 @@ impl Checkout {
         output
     }
 
-    fn check(&self, tag: &str, gitea: &MockServer) -> Output {
-        self.run("check-release.sh", tag, gitea)
+    fn check(&self, tag: &str, github: &MockServer) -> Output {
+        self.run("check-release.sh", tag, github)
     }
 }
 
-/// A Gitea that answers whether v0.2.0 has a release with `status`.
-async fn gitea(status: u16) -> MockServer {
+/// A GitHub that answers whether v0.2.0 has a release with `status`.
+async fn github(status: u16) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/repos/owner/sample/releases/tags/v0.2.0"))
+        .and(path("/repos/owner/sample/releases/tags/v0.2.0"))
         .respond_with(ResponseTemplate::new(status).set_body_json(json!({"message": "an answer"})))
         .mount(&server)
         .await;
@@ -165,7 +165,7 @@ async fn a_tag_on_main_without_a_release_passes() {
     checkout.git(&["push", "--quiet", "origin", "main"]);
     checkout.git(&["switch", "--quiet", "--detach", "v0.2.0"]);
 
-    assert_passes(&checkout.check("v0.2.0", &gitea(404).await));
+    assert_passes(&checkout.check("v0.2.0", &github(404).await));
 }
 
 #[tokio::test]
@@ -174,13 +174,13 @@ async fn an_annotated_tag_passes() {
     checkout.git(&["tag", "--annotate", "--message", "Version", "v0.2.0"]);
     checkout.git(&["push", "--quiet", "origin", "v0.2.0"]);
 
-    assert_passes(&checkout.check("v0.2.0", &gitea(404).await));
+    assert_passes(&checkout.check("v0.2.0", &github(404).await));
 }
 
 #[tokio::test]
 async fn a_tag_that_does_not_agree_fails_before_any_request() {
     let checkout = Checkout::new("disagrees");
-    let gitea = gitea(404).await;
+    let github = github(404).await;
 
     for (tag, message) in [
         (
@@ -194,9 +194,9 @@ async fn a_tag_that_does_not_agree_fails_before_any_request() {
         ),
     ] {
         checkout.tag(tag);
-        assert_fails(&checkout.check(tag, &gitea), message);
+        assert_fails(&checkout.check(tag, &github), message);
     }
-    assert!(gitea.received_requests().await.unwrap().is_empty());
+    assert!(github.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn a_tag_on_a_branch_fails() {
     checkout.commit("not merged");
     checkout.tag("v0.2.0");
 
-    assert_fails(&checkout.check("v0.2.0", &gitea(404).await), NOT_ON_MAIN);
+    assert_fails(&checkout.check("v0.2.0", &github(404).await), NOT_ON_MAIN);
 }
 
 /// It is in the history of `main`, but `main` was never at it, so nothing tested it as `main`. The
@@ -222,7 +222,7 @@ async fn a_tag_on_a_commit_of_a_merged_pull_request_fails() {
     checkout.git(&["push", "--quiet", "origin", "main"]);
     checkout.git(&["switch", "--quiet", "--detach", "v0.2.0"]);
 
-    assert_fails(&checkout.check("v0.2.0", &gitea(404).await), NOT_ON_MAIN);
+    assert_fails(&checkout.check("v0.2.0", &github(404).await), NOT_ON_MAIN);
 }
 
 /// Without the whole history, a tag on `main` could look as if it were not.
@@ -247,7 +247,7 @@ async fn a_checkout_without_the_history_fails() {
     let shallow = Checkout(checkout.0.with_file_name("shallow"));
 
     assert_fails(
-        &shallow.check("v0.2.0", &gitea(404).await),
+        &shallow.check("v0.2.0", &github(404).await),
         "This clone has only part of the history. Run `git fetch --unshallow` first.",
     );
 }
@@ -259,19 +259,19 @@ async fn a_tag_that_was_deleted_or_moved_fails() {
     checkout.tag("v0.2.0");
     let old = checkout.head();
     checkout.git(&["push", "--quiet", "--delete", "origin", "v0.2.0"]);
-    let gitea = gitea(404).await;
+    let github = github(404).await;
     let message = format!(
         "The tag v0.2.0 is no longer on commit {old}, which this run checks. If it was pushed \
          again, use the run that this started."
     );
 
-    assert_fails(&checkout.check("v0.2.0", &gitea), &message);
+    assert_fails(&checkout.check("v0.2.0", &github), &message);
 
     checkout.commit("a fix");
     checkout.git(&["push", "--quiet", "origin", "main"]);
     checkout.git(&["push", "--quiet", "origin", "HEAD:refs/tags/v0.2.0"]);
     checkout.git(&["switch", "--quiet", "--detach", &old]);
-    assert_fails(&checkout.check("v0.2.0", &gitea), &message);
+    assert_fails(&checkout.check("v0.2.0", &github), &message);
 }
 
 const ALREADY_RELEASED: &str = "v0.2.0 already has a release, which was not changed. A published \
@@ -283,30 +283,30 @@ async fn a_tag_that_has_a_release_fails() {
     checkout.tag("v0.2.0");
 
     assert_fails(
-        &checkout.check("v0.2.0", &gitea(200).await),
+        &checkout.check("v0.2.0", &github(200).await),
         ALREADY_RELEASED,
     );
 }
 
 /// An answer that says neither yes nor no must not count as no.
 #[tokio::test]
-async fn a_gitea_that_cannot_tell_fails() {
+async fn a_github_that_cannot_tell_fails() {
     let checkout = Checkout::new("cannot-tell");
     checkout.tag("v0.2.0");
 
     assert_fails(
-        &checkout.check("v0.2.0", &gitea(500).await),
-        "Cannot tell whether v0.2.0 has a release. Gitea answered with status 500:\n\
+        &checkout.check("v0.2.0", &github(500).await),
+        "Cannot tell whether v0.2.0 has a release. GitHub answered with status 500:\n\
          {\"message\":\"an answer\"}",
     );
 }
 
 /// Answers the request that creates a release with `status`.
-async fn answer_create(gitea: &MockServer, status: u16) {
+async fn answer_create(github: &MockServer, status: u16) {
     Mock::given(method("POST"))
-        .and(path("/api/v1/repos/owner/sample/releases"))
+        .and(path("/repos/owner/sample/releases"))
         .respond_with(ResponseTemplate::new(status).set_body_json(json!({"message": "an answer"})))
-        .mount(gitea)
+        .mount(github)
         .await;
 }
 
@@ -314,22 +314,22 @@ async fn answer_create(gitea: &MockServer, status: u16) {
 async fn create(test: &str, changelog: &str) -> Value {
     let checkout = Checkout::with_changelog(test, changelog);
     checkout.tag("v0.2.0");
-    let gitea = gitea(404).await;
-    answer_create(&gitea, 201).await;
+    let github = github(404).await;
+    answer_create(&github, 201).await;
 
-    let output = checkout.run("create-release.sh", "v0.2.0", &gitea);
+    let output = checkout.run("create-release.sh", "v0.2.0", &github);
 
     assert_passes(&output);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "Created the release v0.2.0.\n"
     );
-    let requests = gitea.received_requests().await.unwrap();
+    let requests = github.received_requests().await.unwrap();
     let request = requests.last().unwrap();
     assert_eq!(request.headers["authorization"], format!("token {TOKEN}"));
     assert_eq!(request.headers["content-type"], "application/json");
     let mut body: Value = request.body_json().unwrap();
-    // If the tag is deleted just before the request, Gitea creates it again, here.
+    // If the tag is deleted just before the request, GitHub creates it again, here.
     assert_eq!(body["target_commitish"], checkout.head());
     body.as_object_mut().unwrap().remove("target_commitish");
     body
@@ -381,43 +381,56 @@ async fn control_characters_are_left_out_of_the_notes() {
 async fn nothing_is_created_for_a_tag_that_cannot_be_released() {
     let checkout = Checkout::new("not-created");
     checkout.tag("v0.2.0");
-    let gitea = gitea(200).await;
+    let github = github(200).await;
 
     assert_fails(
-        &checkout.run("create-release.sh", "v0.2.0", &gitea),
+        &checkout.run("create-release.sh", "v0.2.0", &github),
         ALREADY_RELEASED,
     );
-    let requests = gitea.received_requests().await.unwrap();
+    let requests = github.received_requests().await.unwrap();
     assert!(
         requests.iter().all(|request| request.method == "GET"),
         "{requests:?}"
     );
 }
 
-/// Another run created it after the check. Gitea answers with 409, and changes nothing.
+/// Another run created it after the check. GitHub refuses the request, and changes nothing.
 #[tokio::test]
 async fn a_release_created_in_the_meantime_fails() {
     let checkout = Checkout::new("meantime");
     checkout.tag("v0.2.0");
-    let gitea = gitea(404).await;
-    answer_create(&gitea, 409).await;
+    let github = github(404).await;
+    let answer = json!({
+        "message": "Validation Failed",
+        "errors": [{"resource": "Release", "code": "already_exists", "field": "tag_name"}],
+    });
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/sample/releases"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(answer))
+        .mount(&github)
+        .await;
 
     assert_fails(
-        &checkout.run("create-release.sh", "v0.2.0", &gitea),
+        &checkout.run("create-release.sh", "v0.2.0", &github),
         ALREADY_RELEASED,
     );
 }
 
 #[tokio::test]
-async fn a_release_that_gitea_refuses_fails() {
-    let checkout = Checkout::new("refused");
-    checkout.tag("v0.2.0");
-    let gitea = gitea(404).await;
-    answer_create(&gitea, 403).await;
+async fn a_release_that_github_refuses_fails() {
+    // 422 has more than one meaning. This one does not say that the release exists.
+    for status in [403, 422] {
+        let checkout = Checkout::new(&format!("refused-{status}"));
+        checkout.tag("v0.2.0");
+        let github = github(404).await;
+        answer_create(&github, status).await;
 
-    assert_fails(
-        &checkout.run("create-release.sh", "v0.2.0", &gitea),
-        "The release v0.2.0 was not created. Gitea answered with status 403:\n\
-         {\"message\":\"an answer\"}",
-    );
+        assert_fails(
+            &checkout.run("create-release.sh", "v0.2.0", &github),
+            &format!(
+                "The release v0.2.0 was not created. GitHub answered with status {status}:\n\
+                 {{\"message\":\"an answer\"}}"
+            ),
+        );
+    }
 }
