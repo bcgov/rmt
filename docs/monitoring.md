@@ -115,7 +115,7 @@ spec:
 
 ## Prometheus
 
-A `ServiceMonitor` tells Prometheus to fetch the metrics. `honorLabels` keeps the `job` and `instance` labels of the service, instead of those of the collector.
+A `ServiceMonitor` tells Prometheus to fetch the metrics. Prometheus sets the `job` and `instance` labels to the collector's, and renames those of the service to `exported_job` and `exported_instance`. `honorLabels` does not prevent that, because OpenShift [overrides it](https://github.com/openshift/cluster-monitoring-operator/blob/main/assets/prometheus-user-workload/prometheus.yaml). `metricRelabelings` puts the service's labels back, and the [alerts](#alerts) need that.
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -129,7 +129,15 @@ spec:
   endpoints:
     - port: metrics
       interval: 30s
-      honorLabels: true
+      metricRelabelings:
+        - sourceLabels: [exported_job]
+          regex: (.+)
+          targetLabel: job
+        - sourceLabels: [exported_instance]
+          regex: (.+)
+          targetLabel: instance
+        - action: labeldrop
+          regex: exported_(job|instance)
 ```
 
 A namespace usually denies traffic that no `NetworkPolicy` allows. This one lets your services send to the collector, and Prometheus fetch from it. Give your services' pods the label that it selects, or change it.
