@@ -14,4 +14,4 @@ A description that is written apart from the code drifts from it: in `dataOps`, 
 
 - Each handler declares its statuses and content types. A status that no test triggers, or a body that differs from its declared type, is not caught.
 - The names of handlers are the operation IDs, so renaming one changes generated clients.
-- GMT and PMT describe their APIs on their own. The contract in the README, not a shared file, is what they have in common.
+- GMT and PMT describe their APIs on their own. The contract in the documentation, not a shared file, is what they have in common.

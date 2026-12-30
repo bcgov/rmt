@@ -1,6 +1,6 @@
 # Changelog
 
-What changed in each version of RMT, newest first. The README says what counts as a breaking change.
+What changed in each version of RMT, newest first. [Releases](docs/releases.md#breaking-changes) says what counts as a breaking change.
 
 ## 0.1.0 - 2026-12-29
 

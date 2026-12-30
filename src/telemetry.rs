@@ -467,7 +467,7 @@ impl RequestTelemetry {
             }
             let mut attributes = shared.clone();
             // Neither the real path nor a method that the client made up: see "Secrets in logs"
-            // in `README.md`.
+            // in `docs/logging.md`.
             attributes.extend([
                 KeyValue::new("request_id", ids.request_id.clone()),
                 KeyValue::new("correlation_id", ids.correlation_id.clone()),

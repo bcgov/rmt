@@ -1,6 +1,6 @@
 # Version at 0.x as Cargo does, support one version, and draft notes from Git history
 
-RMT and the services built from it follow Semantic Versioning, with the rules in the [README](../../README.md#releases). At `0.x`, a [breaking change](../../GLOSSARY.md) raises the middle number, and everything else, features included, raises the last one. Cargo reads `0.x` versions this way, and it gives the middle number one meaning: there is something to read before an upgrade. If features raised it too, a user could not tell from the version whether anything broke.
+RMT and the services built from it follow Semantic Versioning, with the rules in the [releases guide](../releases.md). At `0.x`, a [breaking change](../../GLOSSARY.md) raises the middle number, and everything else, features included, raises the last one. Cargo reads `0.x` versions this way, and it gives the middle number one meaning: there is something to read before an upgrade. If features raised it too, a user could not tell from the version whether anything broke.
 
 Only the latest version gets fixes. A service starts from a copy of the template rather than depending on it, so it takes over a change by hand, whichever version the change is in. Fixing older versions would need release branches and backports, which nothing asks for.
 

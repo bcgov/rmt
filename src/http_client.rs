@@ -1,4 +1,4 @@
-//! Calls other services over HTTP. See "HTTP client" in `README.md`.
+//! Calls other services over HTTP. See `docs/http-client.md`.
 
 mod attempt_telemetry;
 

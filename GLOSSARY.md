@@ -69,7 +69,7 @@ The longest a service waits for received requests to finish once it has stopped 
 _Avoid_: Grace period, request timeout
 
 **Breaking change**:
-A change that breaks something the README promises, so that whoever relies on it has to act.
+A change that breaks something the README or a guide that it lists promises, so that whoever relies on it has to act.
 _Avoid_: Major change, which names a version number that `0.x` does not raise
 
 **Integration test**:
