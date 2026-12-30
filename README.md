@@ -90,6 +90,7 @@ These guides describe what the service does and promises. A change that breaks a
 | [Service lifecycle](docs/service-lifecycle.md) | Health checks and graceful shutdown |
 | [Logging](docs/logging.md) | Fields, request lines, IDs, and keeping secrets out |
 | [Telemetry](docs/telemetry.md) | Traces, metrics and the local collector |
+| [Monitoring on OpenShift](docs/monitoring.md) | Metrics, alerts and dashboards on the B.C. government's OpenShift |
 | [API description](docs/api-description.md) | `openapi.json`, and how to describe a new endpoint |
 | [HTTP client](docs/http-client.md) | Calling another service: limits, retries and failures |
 | [Security baseline](docs/security.md) | What is included, and what a service has to add |
