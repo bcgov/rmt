@@ -49,7 +49,7 @@ A release starts with a pull request that raises the version. Anyone can prepare
 
    ```sh
    git switch main && git pull --tags
-   git switch -c chore/<issue>-release-X.Y.Z
+   git switch -c chore/ISSUE-release-X.Y.Z
    ```
 
 2. Choose the [version](#version-numbers) from what was merged since the last one, and set it in `Cargo.toml`.
@@ -88,7 +88,7 @@ Once the release pull request is merged, the maintainer tags its merge commit an
 ```sh
 git switch main && git pull
 git log --first-parent --oneline   # Find the merge commit of the release pull request
-git tag vX.Y.Z <merge commit>
+git tag vX.Y.Z MERGE_COMMIT
 git push origin vX.Y.Z
 ```
 

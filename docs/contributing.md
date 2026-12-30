@@ -10,11 +10,11 @@ How to change RMT. AI agents also follow [`AGENTS.md`](../AGENTS.md). For planni
 
 ## Make the change
 
-1. From an up-to-date `main`, create a branch named `<type>/<issue>-<slug>`:
+1. From an up-to-date `main`, create a branch named `<type>/<issue>-<slug>`, such as this one for issue 42:
 
    ```sh
    git switch main && git pull
-   git switch -c fix/<issue>-<slug>
+   git switch -c fix/42-handle-timeout
    ```
 
 2. Write a test that fails for the expected reason, then the code that makes it pass.
@@ -22,7 +22,7 @@ How to change RMT. AI agents also follow [`AGENTS.md`](../AGENTS.md). For planni
    - Put explanations in the guide of the topic, and keep the README short.
    - Use the terms of the [glossary](../GLOSSARY.md).
    - Record a decision that is hard to reverse, or that would surprise a reader, as a new file in [`docs/adr`](adr).
-4. Leave `CHANGELOG.md` and the version alone. They change only in a [release pull request](releases.md#prepare-a-release).
+4. Leave `CHANGELOG.md` and the version alone. They change in a [release pull request](releases.md#prepare-a-release). The only other reason to edit the changelog is to [correct the notes](releases.md#when-something-goes-wrong) of a published version, in Gitea too.
 5. Run `make check`, and the [other checks](development.md#checks) that apply.
 
 Never commit passwords, tokens or other secrets. Name the variable or file that holds one instead.

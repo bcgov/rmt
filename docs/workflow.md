@@ -39,7 +39,7 @@ Use a new session for each ticket. Finish and merge one before starting the next
 
 ```sh
 git switch main && git pull
-git switch -c feat/<ticket>-<slug>
+git switch -c feat/42-short-name   # The ticket is 42
 claude
 ```
 
