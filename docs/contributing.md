@@ -34,4 +34,4 @@ Never commit passwords, tokens or other secrets. Name the variable or file that 
 - Reference the issue in the description: `Closes #<issue>`, or `Refs #<issue>` if some work is left.
 - Paste the output of the checks that you ran.
 
-A maintainer reviews the pull request and merges it with a merge commit, never a squash or a rebase. The [repository settings](releases.md#repository-settings) enforce this. Only the maintainer [releases a version](releases.md#release-a-version).
+A maintainer reviews the pull request and merges it with a merge commit, never a squash or a rebase. The [repository settings](releases.md#repository-settings) allow only that merge style, but they do not require a review: that is up to the people who can merge. Only the maintainer [releases a version](releases.md#release-a-version).

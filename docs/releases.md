@@ -88,9 +88,10 @@ Once the release pull request is merged, the maintainer tags its merge commit an
 ```sh
 git switch main && git pull
 git log --first-parent --oneline   # Find the merge commit of the release pull request
-git tag vX.Y.Z MERGE_COMMIT
-git push origin vX.Y.Z
+git tag vX.Y.Z MERGE_COMMIT && git push origin vX.Y.Z
 ```
+
+Keep the `&&`: if the tag already exists on your machine, perhaps on another commit, the first command fails and nothing is pushed.
 
 The tag starts `.gitea/workflows/release.yaml`. It stops at the first step that fails, and creates the release only as the last one:
 
