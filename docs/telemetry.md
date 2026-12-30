@@ -157,6 +157,8 @@ Open <http://127.0.0.1:3000> and choose **Explore**. Traces are in the **Tempo**
 - Its data is not kept: `make infra-down` deletes it.
 - `make up` and `make down` leave the collector alone, and `make infra-up` and `make infra-down` leave the service alone. The service starts [without the collector](#when-the-collector-is-unavailable).
 
+To run a collector on OpenShift, and see the metrics there, see [monitoring on OpenShift](monitoring.md).
+
 ## When the collector is unavailable
 
 The service starts, `/readyz` succeeds and requests are served as usual, whether the collector is down, rejects exports or accepts connections and never answers.
